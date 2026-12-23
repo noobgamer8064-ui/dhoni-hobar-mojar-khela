@@ -91,7 +91,7 @@ object BoardData {
         ),
         BoardTile(25, "সিলেট স্টেশন", "সিলেট", TileType.STATION, price = 200),
         BoardTile(
-            26, "চাঁপাইনবাবগঞ্জ", "চাঁপাই", TileType.PROPERTY, ColorGroup.YELLOW,
+            26, "চাঁপাইনবাবগঞ্জ", "চাঁপাইনবাবগঞ্জ", TileType.PROPERTY, ColorGroup.YELLOW,
             price = 280, houseCost = 150, rents = listOf(38, 190, 465, 740, 1020, 1275)
         ),
         BoardTile(
@@ -100,7 +100,7 @@ object BoardData {
         ),
         BoardTile(28, "পানি সুবিধা", "পানি", TileType.UTILITY, price = 150),
         BoardTile(
-            29, "মৌলভীবাজার", "মৌলভী", TileType.PROPERTY, ColorGroup.GREEN,
+            29, "মৌলভীবাজার", "মৌলভীবাজার", TileType.PROPERTY, ColorGroup.GREEN,
             price = 300, houseCost = 200, rents = listOf(42, 220, 520, 820, 1120, 1400)
         ),
 

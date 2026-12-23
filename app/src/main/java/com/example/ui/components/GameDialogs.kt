@@ -45,7 +45,8 @@ fun PropertyInspectorDialog(
     val ownership = state.ownership[tileIndex]
     val owner = ownership?.let { state.players.getOrNull(it.ownerId) }
     val active = state.activePlayer
-    val isOwnedByActive = active != null && ownership?.ownerId == active.id && !active.isBot
+    val isMyTurn = active != null && active.id == state.localPlayerId && !active.isBot
+    val isOwnedByActive = isMyTurn && ownership?.ownerId == active.id
 
     val headerColor = tile.colorGroup?.color ?: when (tile.type) {
         TileType.STATION -> Color(0xFF5B21B6)
@@ -454,7 +455,7 @@ fun AuctionDialog(
                         )
                     }
 
-                    if (!bidder.isBot) {
+                    if (bidder.id == state.localPlayerId && !bidder.isBot) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                             Button(
                                 onClick = { onBid(20) },
@@ -484,7 +485,12 @@ fun AuctionDialog(
                             Text("বাদ দিন (পাস)", fontFamily = HindSiliguriFontFamily, color = MoneyLossRed, fontWeight = FontWeight.Bold)
                         }
                     } else {
-                        Text("এআই বট দর বিবেচনা করছে...", fontFamily = HindSiliguriFontFamily, fontSize = 13.sp, color = InfoAmber)
+                        Text(
+                            text = if (bidder.isBot) "এআই বট দর বিবেচনা করছে..." else "${bidder.name} দর বিবেচনা করছেন...",
+                            fontFamily = HindSiliguriFontFamily,
+                            fontSize = 13.sp,
+                            color = InfoAmber
+                        )
                     }
                 }
             }
@@ -499,10 +505,10 @@ fun AssetManagerDialog(
     onSelectTile: (Int) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val active = state.activePlayer ?: return
-    val ownedTiles = remember(state.ownership, active.id) {
+    val localPlayer = state.localPlayer ?: return
+    val ownedTiles = remember(state.ownership, localPlayer.id) {
         state.ownership.entries
-            .filter { it.value.ownerId == active.id }
+            .filter { it.value.ownerId == localPlayer.id }
             .map { state.tiles[it.key] to it.value }
             .sortedBy { it.first.index }
     }
@@ -561,7 +567,7 @@ fun AssetManagerDialog(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     items(ownedTiles, key = { it.first.index }) { (tile, own) ->
-                        val canBuild = GameEngine.canBuildHouse(state, active.id, tile.index)
+                        val canBuild = GameEngine.canBuildHouse(state, localPlayer.id, tile.index)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -855,14 +861,16 @@ fun TradeConfirmDialog(
 
 @Composable
 fun MatchLogDialog(
-    logs: List<GameLogEntry>,
+    state: GameState,
     onDismiss: () -> Unit
 ) {
+    var tab by remember { mutableIntStateOf(0) } // 0 = খেলোয়াড় তালিকা, 1 = খেলার লগ
+
     Dialog(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 480.dp)
+                .heightIn(max = 510.dp)
                 .clip(RoundedCornerShape(22.dp))
                 .background(FrameSurface)
                 .border(2.dp, GoldPrimary.copy(alpha = 0.6f), RoundedCornerShape(22.dp))
@@ -873,9 +881,9 @@ fun MatchLogDialog(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = "খেলার লগ",
+                    text = "খেলার ইতিহাস ও খেলোয়াড়",
                     fontFamily = NotoSerifBengaliFontFamily,
-                    fontSize = 18.sp,
+                    fontSize = 17.sp,
                     fontWeight = FontWeight.Bold,
                     color = GoldBright
                 )
@@ -883,38 +891,119 @@ fun MatchLogDialog(
                     Icon(Icons.Filled.Close, contentDescription = "বন্ধ করুন", tint = WarmCreamText)
                 }
             }
-            LazyColumn(
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(logs, key = { it.id }) { entry ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(FrameElevated, RoundedCornerShape(10.dp))
-                            .padding(horizontal = 10.dp, vertical = 7.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.Top
-                    ) {
-                        Box(
+                SelectablePill("খেলোয়াড় (${state.players.size})", tab == 0, { tab = 0 }, Modifier.weight(1f))
+                SelectablePill("খেলার লগ (${state.logs.size})", tab == 1, { tab = 1 }, Modifier.weight(1f))
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+
+            if (tab == 0) {
+                LazyColumn(
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    items(state.players, key = { it.id }) { p ->
+                        val isActive = p.id == state.activePlayer?.id && !p.isBankrupt
+                        val isMe = p.id == state.localPlayerId
+                        val props = GameEngine.ownedTileCount(state, p.id)
+                        val nw = GameEngine.calculateNetWorth(state, p)
+                        Row(
                             modifier = Modifier
-                                .padding(top = 5.dp)
-                                .size(7.dp)
-                                .background(entry.accentColor ?: MutedSlate, CircleShape)
-                        )
-                        Column {
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (isActive) EmeraldFeltMid else FrameElevated)
+                                .border(
+                                    width = if (isActive) 2.dp else 1.dp,
+                                    color = if (isActive) GoldBright else p.colorOption.color.copy(alpha = 0.7f),
+                                    shape = RoundedCornerShape(12.dp)
+                                )
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(32.dp)
+                                        .background(TileIvory, CircleShape)
+                                        .border(2.dp, p.colorOption.color, CircleShape),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    PetAvatarIcon(pet = p.pet, size = 25.dp)
+                                }
+                                Column {
+                                    Text(
+                                        text = p.name + if (isMe) " (আপনি)" else "",
+                                        fontFamily = HindSiliguriFontFamily,
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = WarmCreamText
+                                    )
+                                    val statusText = when {
+                                        p.isBankrupt -> "দেউলিয়া"
+                                        p.connectionStatus == ConnectionStatus.DISCONNECTED -> "সংযোগ বিচ্ছিন্ন"
+                                        p.inJail -> "জেলে • $props জমি"
+                                        else -> "$props জমি • মোট ${GameEngine.formatTaka(nw)}"
+                                    }
+                                    Text(
+                                        text = statusText,
+                                        fontFamily = HindSiliguriFontFamily,
+                                        fontSize = 11.sp,
+                                        color = if (p.isBankrupt || p.connectionStatus == ConnectionStatus.DISCONNECTED) MoneyLossRed else MutedSlate
+                                    )
+                                }
+                            }
                             Text(
-                                text = entry.textBn,
+                                text = GameEngine.formatTaka(p.cash),
                                 fontFamily = HindSiliguriFontFamily,
-                                fontSize = 12.5.sp,
-                                color = WarmCreamText
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = GoldBright
                             )
-                            Text(
-                                text = "রাউন্ড ${entry.roundNumber}",
-                                fontFamily = HindSiliguriFontFamily,
-                                fontSize = 10.sp,
-                                color = MutedSlate
+                        }
+                    }
+                }
+            } else {
+                LazyColumn(
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    items(state.logs, key = { it.id }) { entry ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(FrameElevated, RoundedCornerShape(10.dp))
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .padding(top = 5.dp)
+                                    .size(7.dp)
+                                    .background(entry.accentColor ?: MutedSlate, CircleShape)
                             )
+                            Column {
+                                Text(
+                                    text = entry.textBn,
+                                    fontFamily = HindSiliguriFontFamily,
+                                    fontSize = 12.5.sp,
+                                    color = WarmCreamText
+                                )
+                                Text(
+                                    text = "রাউন্ড ${entry.roundNumber}",
+                                    fontFamily = HindSiliguriFontFamily,
+                                    fontSize = 10.sp,
+                                    color = MutedSlate
+                                )
+                            }
                         }
                     }
                 }

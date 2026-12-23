@@ -16,6 +16,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.game.GameViewModel
+import com.example.game.WifiSessionRole
 import com.example.ui.components.GameScreen
 import com.example.ui.components.LobbyScreen
 import com.example.ui.theme.*
@@ -43,6 +44,10 @@ fun DhoniGameRoot(vm: GameViewModel = viewModel()) {
         LobbyScreen(
             lobby = lobby,
             onSetGameMode = vm::setGameMode,
+            onSetLocalName = vm::setLocalPlayerName,
+            onSetLocalPet = vm::setLocalPet,
+            onSetLocalColor = vm::setLocalColor,
+            onSetBotCount = vm::setBotCount,
             onSetDifficulty = vm::setAiDifficulty,
             onSetWinCondition = vm::setWinCondition,
             onSetRoundLimit = vm::setRoundLimit,
@@ -50,12 +55,16 @@ fun DhoniGameRoot(vm: GameViewModel = viewModel()) {
             onSetTaxRule = vm::setTaxRule,
             onSetGameSpeed = vm::setGameSpeed,
             onToggleSound = vm::toggleLobbySound,
-            onAddSeat = vm::addSeat,
-            onRemoveSeat = vm::removeSeat,
-            onUpdateSeatName = vm::updateSeatName,
-            onToggleSeatBot = vm::toggleSeatBot,
-            onSelectPet = vm::selectSeatPet,
-            onSelectColor = vm::selectSeatColor,
+            onSetRoomName = vm::setRoomName,
+            onStartHostingRoom = vm::startHostingRoom,
+            onStopHostingRoom = vm::stopHostingRoom,
+            onAddHostBot = vm::addHostBot,
+            onRemoveHostSeat = vm::removeHostSeat,
+            onResumeSavedHostMatch = vm::resumeSavedHostMatch,
+            onRefreshRooms = vm::startRoomDiscovery,
+            onJoinWifiRoom = vm::joinWifiRoom,
+            onJoinWifiByIp = vm::joinWifiByIp,
+            onLeaveJoinedRoom = vm::leaveJoinedRoom,
             onStartGame = vm::startGame
         )
     } else {
@@ -84,8 +93,17 @@ fun DhoniGameRoot(vm: GameViewModel = viewModel()) {
             onRespondTrade = vm::respondToTrade,
             onToggleSound = vm::toggleSound,
             onSetGameSpeed = vm::setGameSpeed,
+            onPauseSaveHost = vm::pauseAndSaveHostMatch,
+            onResumeHost = vm::resumePausedHostMatch,
+            onTakeOverDisconnectedWithBot = vm::takeOverDisconnectedPlayerWithBot,
             onDismissBigEvent = vm::dismissBigEvent,
-            onPlayAgain = vm::startGame,
+            onPlayAgain = {
+                if (currentGame.wifiRole == WifiSessionRole.CLIENT) {
+                    vm.returnToLobby()
+                } else {
+                    vm.startGame()
+                }
+            },
             onBackToLobby = { showExitConfirm = true }
         )
 
@@ -103,7 +121,10 @@ fun DhoniGameRoot(vm: GameViewModel = viewModel()) {
                 },
                 text = {
                     Text(
-                        text = "বর্তমান খেলাটি শেষ হয়ে যাবে এবং আপনি নতুন খেলা শুরু করতে পারবেন।",
+                        text = if (currentGame.wifiRole == WifiSessionRole.HOST)
+                            "খেলাটি স্থানীয়ভাবে সংরক্ষণ করে লবিতে ফিরে যাওয়া হবে।"
+                        else
+                            "বর্তমান খেলা থেকে বের হয়ে লবিতে ফিরে যাবেন?",
                         fontFamily = HindSiliguriFontFamily,
                         color = WarmCreamText
                     )

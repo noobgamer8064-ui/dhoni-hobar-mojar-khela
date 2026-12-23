@@ -2,6 +2,7 @@ package com.example.game
 
 import androidx.compose.ui.graphics.Color
 import com.example.ui.theme.*
+import java.util.UUID
 
 enum class PetType(val labelBn: String) {
     TIGER("বাঘ"),
@@ -22,9 +23,22 @@ enum class PlayerColorOption(val labelBn: String, val color: Color) {
     CORAL("কমলা", PlayerCoral)
 }
 
+/**
+ * One Mobile = One Human Player:
+ * - SOLO_VS_AI: 1 local human + 1..5 AI Bots
+ * - HOST_WIFI: Authoritative host on local Wi-Fi/Hotspot + remote human phones (+ optional bots)
+ * - JOIN_WIFI: Client phone discovering & joining a local Wi-Fi room
+ */
 enum class GameMode(val labelBn: String, val subtitleBn: String) {
-    PASS_AND_PLAY("পাস অ্যান্ড প্লে", "একই ফোনে ২–৬ জন বন্ধু"),
-    SOLO_VS_AI("সোলো বনাম এআই", "১ জন মানুষ + ১–৫টি বট")
+    SOLO_VS_AI("সোলো বনাম এআই", "১ জন মানুষ + ১–৫টি এআই বট"),
+    HOST_WIFI("Host on This Wi-Fi", "নিজের মোবাইলে রুম হোস্ট করুন"),
+    JOIN_WIFI("Find Local Rooms", "একই Wi-Fi-এর রুমে যোগ দিন")
+}
+
+enum class ConnectionStatus(val labelBn: String) {
+    CONNECTED("সংযুক্ত"),
+    DISCONNECTED("বিচ্ছিন্ন"),
+    BOT_CONTROLLED("এআই বট")
 }
 
 enum class AiDifficulty(val labelBn: String) {
@@ -80,7 +94,6 @@ data class BoardTile(
     val rents: List<Int> = emptyList()
 ) {
     val mortgageValue: Int get() = price / 2
-    // PDF says 55%–60% of purchase price to redeem; using 55% rounded to nearest 5
     val redeemCost: Int get() = ((price * 0.55) / 5.0).let { kotlin.math.ceil(it) * 5 }.toInt()
     val isPurchasable: Boolean
         get() = type == TileType.PROPERTY || type == TileType.STATION || type == TileType.UTILITY
@@ -119,7 +132,9 @@ data class PlayerSeatConfig(
     val name: String,
     val isBot: Boolean,
     val pet: PetType,
-    val colorOption: PlayerColorOption
+    val colorOption: PlayerColorOption,
+    val clientId: String = "",
+    val connectionStatus: ConnectionStatus = ConnectionStatus.CONNECTED
 )
 
 data class PlayerState(
@@ -134,7 +149,9 @@ data class PlayerState(
     val inJail: Boolean = false,
     val jailTurns: Int = 0,
     val jailFreeCards: Int = 0,
-    val hasUtilityDiscount: Boolean = false
+    val hasUtilityDiscount: Boolean = false,
+    val clientId: String = "",
+    val connectionStatus: ConnectionStatus = ConnectionStatus.CONNECTED
 )
 
 data class TileOwnership(
@@ -248,6 +265,25 @@ data class GameLogEntry(
     val roundNumber: Int = 1
 )
 
+data class DiscoveredWifiRoom(
+    val serviceName: String,
+    val roomName: String,
+    val hostName: String,
+    val hostAddress: String,
+    val port: Int,
+    val joinedPlayers: Int,
+    val maxPlayers: Int = 6,
+    val inGame: Boolean = false
+) {
+    val availableSeats: Int get() = (maxPlayers - joinedPlayers).coerceAtLeast(0)
+}
+
+enum class WifiSessionRole {
+    NONE,
+    HOST,
+    CLIENT
+}
+
 data class LobbyState(
     val gameMode: GameMode = GameMode.SOLO_VS_AI,
     val aiDifficulty: AiDifficulty = AiDifficulty.MEDIUM,
@@ -258,17 +294,25 @@ data class LobbyState(
     val taxRule: TaxRule = TaxRule.FLAT_200,
     val soundEnabled: Boolean = true,
     val gameSpeed: GameSpeed = GameSpeed.NORMAL,
-    val seats: List<PlayerSeatConfig> = defaultSeats()
-) {
-    companion object {
-        fun defaultSeats(): List<PlayerSeatConfig> = listOf(
-            PlayerSeatConfig(0, "আপনি", false, PetType.TIGER, PlayerColorOption.CRIMSON),
-            PlayerSeatConfig(1, "বট ১", true, PetType.ELEPHANT, PlayerColorOption.ROYAL_BLUE),
-            PlayerSeatConfig(2, "বট ২", true, PetType.PANDA, PlayerColorOption.AMBER_GOLD),
-            PlayerSeatConfig(3, "বট ৩", true, PetType.RABBIT, PlayerColorOption.VIOLET)
-        )
-    }
-}
+    // Single local human profile (One Mobile = One Human Player)
+    val localClientId: String = UUID.randomUUID().toString(),
+    val localPlayerName: String = "আপনি",
+    val localPet: PetType = PetType.TIGER,
+    val localColor: PlayerColorOption = PlayerColorOption.CRIMSON,
+    val botCount: Int = 3,
+    // Local Wi-Fi Multiplayer Lobby
+    val roomName: String = "ধনী খেলার রুম",
+    val isHostingRoom: Boolean = false,
+    val hostIpAddress: String = "",
+    val hostPort: Int = 0,
+    val wifiSeats: List<PlayerSeatConfig> = emptyList(),
+    val isDiscoveringRooms: Boolean = false,
+    val discoveredRooms: List<DiscoveredWifiRoom> = emptyList(),
+    val joinedRoom: DiscoveredWifiRoom? = null,
+    val assignedClientPlayerId: Int? = null,
+    val wifiErrorBn: String? = null,
+    val hasSavedHostMatch: Boolean = false
+)
 
 data class GameState(
     val tiles: List<BoardTile> = BoardData.tiles,
@@ -305,10 +349,17 @@ data class GameState(
     val targetNetWorth: Int = 4500,
     val taxRule: TaxRule = TaxRule.FLAT_200,
     val soundEnabled: Boolean = true,
-    val gameSpeed: GameSpeed = GameSpeed.NORMAL
+    val gameSpeed: GameSpeed = GameSpeed.NORMAL,
+    // One Mobile = One Human Player identity + Local Wi-Fi sync state
+    val localPlayerId: Int = 0,
+    val wifiRole: WifiSessionRole = WifiSessionRole.NONE,
+    val isHostPaused: Boolean = false,
+    val hostDisconnected: Boolean = false
 ) {
     val activePlayer: PlayerState?
         get() = players.getOrNull(currentPlayerIndex)
+    val localPlayer: PlayerState?
+        get() = players.firstOrNull { it.id == localPlayerId } ?: players.firstOrNull()
     val diceTotal: Int get() = die1 + die2
     val isDoubles: Boolean get() = die1 == die2
 }

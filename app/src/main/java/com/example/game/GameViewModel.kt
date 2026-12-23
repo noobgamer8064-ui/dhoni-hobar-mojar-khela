@@ -1,8 +1,10 @@
 package com.example.game
 
+import android.app.Application
 import androidx.compose.ui.graphics.Color
-import androidx.lifecycle.ViewModel
+import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.network.*
 import com.example.ui.theme.EmeraldFeltBright
 import com.example.ui.theme.GoldBright
 import com.example.ui.theme.GoldPrimary
@@ -17,11 +19,18 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.LinkedHashSet
+import java.util.UUID
 import kotlin.random.Random
 
-class GameViewModel : ViewModel() {
+class GameViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val _lobbyState = MutableStateFlow(LobbyState())
+    private val wifiManager = LocalWifiManager(application)
+    private val matchStorage = LocalMatchStorage(application)
+
+    private val _lobbyState = MutableStateFlow(
+        LobbyState(hasSavedHostMatch = matchStorage.hasSavedHostMatch())
+    )
     val lobbyState: StateFlow<LobbyState> = _lobbyState.asStateFlow()
 
     private val _gameState = MutableStateFlow<GameState?>(null)
@@ -31,12 +40,42 @@ class GameViewModel : ViewModel() {
     private var logSeq = 1L
     private var pendingDoubleStationRent = false
 
+    // Action deduplication set on Authoritative Host
+    private val processedActionIds = LinkedHashSet<String>()
+
     // Managed coroutine jobs to eliminate double-dice / AI re-entrancy softlocks
     private var aiActionJob: Job? = null
     private var aiAuctionJob: Job? = null
     private var activeRollJob: Job? = null
     private var activeCardJob: Job? = null
     private var bigEventJob: Job? = null
+
+    init {
+        viewModelScope.launch {
+            wifiManager.discoveredRooms.collect { rooms ->
+                _lobbyState.update { it.copy(discoveredRooms = rooms) }
+            }
+        }
+
+        wifiManager.onClientMessageReceived = { env, sendReply ->
+            handleClientEnvelope(env, sendReply)
+        }
+        wifiManager.onClientDisconnected = { clientId ->
+            handleClientDisconnected(clientId)
+        }
+        wifiManager.onHostMessageReceived = { env ->
+            handleHostEnvelope(env)
+        }
+        wifiManager.onDisconnectedFromHost = { reason ->
+            handleDisconnectedFromHost(reason)
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        cancelActiveJobs()
+        wifiManager.shutdown()
+    }
 
     private fun speedFactor(): Double =
         (_gameState.value?.gameSpeed ?: _lobbyState.value.gameSpeed).delayFactor
@@ -61,58 +100,141 @@ class GameViewModel : ViewModel() {
     }
 
     // -------------------------------------------------------------------------
-    // Lobby Actions
+    // Lobby Actions (One Mobile = One Human Player)
     // -------------------------------------------------------------------------
 
     fun setGameMode(mode: GameMode) {
-        _lobbyState.update { state ->
-            val updatedSeats = state.seats.mapIndexed { idx, seat ->
-                when (mode) {
-                    GameMode.PASS_AND_PLAY -> seat.copy(
-                        isBot = false,
-                        name = if (seat.name.startsWith("বট ")) "খেলোয়াড় ${idx + 1}" else seat.name
+        val current = _lobbyState.value
+        if (current.gameMode == mode) return
+
+        if (current.isHostingRoom && mode != GameMode.HOST_WIFI) {
+            wifiManager.stopHosting()
+        }
+        if (current.joinedRoom != null && mode != GameMode.JOIN_WIFI) {
+            wifiManager.disconnectFromHost()
+        }
+        if (mode == GameMode.JOIN_WIFI) {
+            wifiManager.startDiscovery()
+        } else {
+            wifiManager.stopDiscovery()
+        }
+
+        _lobbyState.update {
+            it.copy(
+                gameMode = mode,
+                isHostingRoom = if (mode == GameMode.HOST_WIFI) it.isHostingRoom else false,
+                wifiSeats = if (mode == GameMode.HOST_WIFI) it.wifiSeats else emptyList(),
+                joinedRoom = if (mode == GameMode.JOIN_WIFI) it.joinedRoom else null,
+                assignedClientPlayerId = if (mode == GameMode.JOIN_WIFI) it.assignedClientPlayerId else null,
+                isDiscoveringRooms = mode == GameMode.JOIN_WIFI,
+                wifiErrorBn = null,
+                hasSavedHostMatch = matchStorage.hasSavedHostMatch()
+            )
+        }
+    }
+
+    fun setLocalPlayerName(name: String) {
+        val trimmed = name.take(14)
+        _lobbyState.update { it.copy(localPlayerName = trimmed) }
+        syncLocalProfileToRoom()
+    }
+
+    fun setLocalPet(pet: PetType) {
+        val lobby = _lobbyState.value
+        // In a Wi-Fi room, prevent picking a pet already claimed by someone else
+        val mySeatIdx = if (lobby.isHostingRoom) 0 else lobby.assignedClientPlayerId
+        if (mySeatIdx != null) {
+            val takenByOther = lobby.wifiSeats.any { it.seatIndex != mySeatIdx && it.pet == pet }
+            if (takenByOther) return
+        }
+        _lobbyState.update { it.copy(localPet = pet) }
+        syncLocalProfileToRoom()
+    }
+
+    fun setLocalColor(colorOption: PlayerColorOption) {
+        val lobby = _lobbyState.value
+        val mySeatIdx = if (lobby.isHostingRoom) 0 else lobby.assignedClientPlayerId
+        if (mySeatIdx != null) {
+            val takenByOther = lobby.wifiSeats.any { it.seatIndex != mySeatIdx && it.colorOption == colorOption }
+            if (takenByOther) return
+        }
+        _lobbyState.update { it.copy(localColor = colorOption) }
+        syncLocalProfileToRoom()
+    }
+
+    private fun syncLocalProfileToRoom() {
+        val lobby = _lobbyState.value
+        if (lobby.isHostingRoom) {
+            val updatedSeats = lobby.wifiSeats.map { seat ->
+                if (seat.seatIndex == 0) {
+                    seat.copy(
+                        name = lobby.localPlayerName.ifBlank { "হোস্ট" },
+                        pet = lobby.localPet,
+                        colorOption = lobby.localColor
                     )
-                    GameMode.SOLO_VS_AI -> seat.copy(
-                        isBot = idx > 0,
-                        name = if (idx == 0) {
-                            if (seat.name.startsWith("খেলোয়াড় ")) "আপনি" else seat.name
-                        } else {
-                            if (seat.name.startsWith("খেলোয়াড় ") || seat.name == "আপনি") "বট $idx" else seat.name
-                        }
-                    )
-                }
+                } else seat
             }
-            state.copy(gameMode = mode, seats = updatedSeats)
+            _lobbyState.update { it.copy(wifiSeats = updatedSeats) }
+            broadcastHostLobbySync()
+        } else if (lobby.joinedRoom != null) {
+            wifiManager.sendToHost(
+                ClientEnvelope(
+                    type = ClientMessageType.PROFILE_UPDATE,
+                    clientId = lobby.localClientId,
+                    playerName = lobby.localPlayerName.ifBlank { "খেলোয়াড়" },
+                    petName = lobby.localPet.name,
+                    colorName = lobby.localColor.name
+                )
+            )
+        }
+    }
+
+    fun setBotCount(count: Int) {
+        _lobbyState.update { it.copy(botCount = count.coerceIn(1, 5)) }
+    }
+
+    fun setRoomName(name: String) {
+        _lobbyState.update { it.copy(roomName = name.take(22)) }
+        if (_lobbyState.value.isHostingRoom) {
+            broadcastHostLobbySync()
         }
     }
 
     fun setAiDifficulty(difficulty: AiDifficulty) {
         _lobbyState.update { it.copy(aiDifficulty = difficulty) }
+        if (_lobbyState.value.isHostingRoom) broadcastHostLobbySync()
     }
 
     fun setWinCondition(condition: WinConditionType) {
         _lobbyState.update { it.copy(winCondition = condition) }
+        if (_lobbyState.value.isHostingRoom) broadcastHostLobbySync()
     }
 
     fun setRoundLimit(rounds: Int) {
         _lobbyState.update { it.copy(roundLimit = rounds.coerceIn(10, 50)) }
+        if (_lobbyState.value.isHostingRoom) broadcastHostLobbySync()
     }
 
     fun setTargetNetWorth(target: Int) {
         _lobbyState.update { it.copy(targetNetWorth = target) }
+        if (_lobbyState.value.isHostingRoom) broadcastHostLobbySync()
     }
 
     fun setStartingCash(amount: Int) {
         _lobbyState.update { it.copy(startingCash = amount) }
+        if (_lobbyState.value.isHostingRoom) broadcastHostLobbySync()
     }
 
     fun setTaxRule(rule: TaxRule) {
         _lobbyState.update { it.copy(taxRule = rule) }
+        if (_lobbyState.value.isHostingRoom) broadcastHostLobbySync()
     }
 
     fun setGameSpeed(speed: GameSpeed) {
         _lobbyState.update { it.copy(gameSpeed = speed) }
         _gameState.update { it?.copy(gameSpeed = speed) }
+        broadcastHostStateIfNeeded()
+        if (_lobbyState.value.isHostingRoom && _gameState.value == null) broadcastHostLobbySync()
     }
 
     fun cycleGameSpeed() {
@@ -124,89 +246,644 @@ class GameViewModel : ViewModel() {
         _lobbyState.update { it.copy(soundEnabled = !it.soundEnabled) }
     }
 
-    fun addSeat() {
-        _lobbyState.update { state ->
-            if (state.seats.size >= 6) return@update state
-            val usedPets = state.seats.map { it.pet }.toSet()
-            val usedColors = state.seats.map { it.colorOption }.toSet()
-            val nextPet = PetType.entries.firstOrNull { it !in usedPets } ?: PetType.BIRD
-            val nextColor = PlayerColorOption.entries.firstOrNull { it !in usedColors }
-                ?: PlayerColorOption.CORAL
-            val idx = state.seats.size
-            val isBot = state.gameMode == GameMode.SOLO_VS_AI
-            val newSeat = PlayerSeatConfig(
+    // -------------------------------------------------------------------------
+    // Local Wi-Fi Hosting (Host on This Wi-Fi)
+    // -------------------------------------------------------------------------
+
+    fun startHostingRoom() {
+        val lobby = _lobbyState.value
+        val hostName = lobby.localPlayerName.ifBlank { "হোস্ট" }
+        val cleanRoom = lobby.roomName.ifBlank { "$hostName-এর রুম" }
+        val hostSeat = PlayerSeatConfig(
+            seatIndex = 0,
+            name = hostName,
+            isBot = false,
+            pet = lobby.localPet,
+            colorOption = lobby.localColor,
+            clientId = lobby.localClientId,
+            connectionStatus = ConnectionStatus.CONNECTED
+        )
+        _lobbyState.update {
+            it.copy(
+                roomName = cleanRoom,
+                wifiSeats = listOf(hostSeat),
+                wifiErrorBn = null
+            )
+        }
+
+        wifiManager.startHosting(
+            roomName = cleanRoom,
+            hostName = hostName,
+            joinedCount = 1,
+            onStarted = { ip, port ->
+                _lobbyState.update {
+                    it.copy(
+                        isHostingRoom = true,
+                        hostIpAddress = ip,
+                        hostPort = port,
+                        wifiErrorBn = null
+                    )
+                }
+            },
+            onError = { err ->
+                _lobbyState.update { it.copy(isHostingRoom = false, wifiErrorBn = err) }
+            }
+        )
+    }
+
+    fun stopHostingRoom() {
+        wifiManager.stopHosting()
+        _lobbyState.update {
+            it.copy(
+                isHostingRoom = false,
+                hostIpAddress = "",
+                hostPort = 0,
+                wifiSeats = emptyList(),
+                wifiErrorBn = null
+            )
+        }
+    }
+
+    fun addHostBot() {
+        _lobbyState.update { lobby ->
+            if (!lobby.isHostingRoom || lobby.wifiSeats.size >= 6) return@update lobby
+            val usedPets = lobby.wifiSeats.map { it.pet }.toSet()
+            val usedColors = lobby.wifiSeats.map { it.colorOption }.toSet()
+            val nextPet = PetType.entries.firstOrNull { it !in usedPets } ?: return@update lobby
+            val nextColor = PlayerColorOption.entries.firstOrNull { it !in usedColors } ?: return@update lobby
+            val idx = lobby.wifiSeats.size
+            val botSeat = PlayerSeatConfig(
                 seatIndex = idx,
-                name = if (isBot) "বট $idx" else "খেলোয়াড় ${idx + 1}",
-                isBot = isBot,
+                name = "বট $idx",
+                isBot = true,
                 pet = nextPet,
-                colorOption = nextColor
+                colorOption = nextColor,
+                clientId = "",
+                connectionStatus = ConnectionStatus.BOT_CONTROLLED
             )
-            state.copy(seats = state.seats + newSeat)
+            lobby.copy(wifiSeats = lobby.wifiSeats + botSeat)
         }
+        broadcastHostLobbySync()
     }
 
-    fun removeSeat(seatIndex: Int) {
-        _lobbyState.update { state ->
-            if (state.seats.size <= 2) return@update state
-            val filtered = state.seats.filterNot { it.seatIndex == seatIndex }
+    fun removeHostSeat(seatIndex: Int) {
+        if (seatIndex <= 0) return
+        _lobbyState.update { lobby ->
+            val filtered = lobby.wifiSeats.filterNot { it.seatIndex == seatIndex }
                 .mapIndexed { newIdx, s -> s.copy(seatIndex = newIdx) }
-            state.copy(seats = filtered)
+            lobby.copy(wifiSeats = filtered)
         }
+        broadcastHostLobbySync()
     }
 
-    fun updateSeatName(seatIndex: Int, name: String) {
-        _lobbyState.update { state ->
-            state.copy(
-                seats = state.seats.map {
-                    if (it.seatIndex == seatIndex) it.copy(name = name.take(14)) else it
-                }
-            )
-        }
+    private fun broadcastHostLobbySync() {
+        val lobby = _lobbyState.value
+        if (!lobby.isHostingRoom) return
+        val inGame = _gameState.value != null
+        val hostName = lobby.wifiSeats.firstOrNull()?.name ?: lobby.localPlayerName.ifBlank { "হোস্ট" }
+        wifiManager.updateHostedMetadata(
+            roomName = lobby.roomName.ifBlank { "ধনী খেলার রুম" },
+            hostName = hostName,
+            joinedCount = lobby.wifiSeats.size.coerceAtLeast(1),
+            inGame = inGame
+        )
+        val dto = LobbySyncDto(
+            roomName = lobby.roomName.ifBlank { "ধনী খেলার রুম" },
+            hostName = hostName,
+            seats = lobby.wifiSeats.map { it.toDto() },
+            startingCash = lobby.startingCash,
+            winConditionName = lobby.winCondition.name,
+            roundLimit = lobby.roundLimit,
+            targetNetWorth = lobby.targetNetWorth,
+            taxRuleName = lobby.taxRule.name,
+            aiDifficultyName = lobby.aiDifficulty.name,
+            gameSpeedName = lobby.gameSpeed.name,
+            inGame = inGame
+        )
+        wifiManager.broadcastToAllClients(HostEnvelope(type = HostMessageType.LOBBY_SYNC, lobby = dto))
     }
 
-    fun toggleSeatBot(seatIndex: Int) {
-        _lobbyState.update { state ->
-            if (seatIndex == 0 && state.gameMode == GameMode.SOLO_VS_AI) return@update state
-            state.copy(
-                seats = state.seats.map {
-                    if (it.seatIndex == seatIndex) it.copy(isBot = !it.isBot) else it
-                }
-            )
-        }
+    // -------------------------------------------------------------------------
+    // Local Wi-Fi Client Discovery & Joining (Find Local Rooms)
+    // -------------------------------------------------------------------------
+
+    fun startRoomDiscovery() {
+        _lobbyState.update { it.copy(isDiscoveringRooms = true, wifiErrorBn = null) }
+        wifiManager.startDiscovery()
     }
 
-    fun selectSeatPet(seatIndex: Int, pet: PetType) {
-        _lobbyState.update { state ->
-            val taken = state.seats.any { it.seatIndex != seatIndex && it.pet == pet }
-            if (taken) return@update state
-            state.copy(
-                seats = state.seats.map {
-                    if (it.seatIndex == seatIndex) it.copy(pet = pet) else it
-                }
-            )
-        }
+    fun stopRoomDiscovery() {
+        wifiManager.stopDiscovery()
+        _lobbyState.update { it.copy(isDiscoveringRooms = false) }
     }
 
-    fun selectSeatColor(seatIndex: Int, colorOption: PlayerColorOption) {
-        _lobbyState.update { state ->
-            val taken = state.seats.any { it.seatIndex != seatIndex && it.colorOption == colorOption }
-            if (taken) return@update state
-            state.copy(
-                seats = state.seats.map {
-                    if (it.seatIndex == seatIndex) it.copy(colorOption = colorOption) else it
+    fun joinWifiRoom(room: DiscoveredWifiRoom) {
+        val lobby = _lobbyState.value
+        _lobbyState.update { it.copy(wifiErrorBn = null, joinedRoom = room) }
+        wifiManager.stopDiscovery()
+        wifiManager.connectToHost(
+            hostAddress = room.hostAddress,
+            port = room.port,
+            joinEnvelope = ClientEnvelope(
+                type = ClientMessageType.JOIN_REQUEST,
+                clientId = lobby.localClientId,
+                playerName = lobby.localPlayerName.ifBlank { "খেলোয়াড়" },
+                petName = lobby.localPet.name,
+                colorName = lobby.localColor.name
+            ),
+            onError = { err ->
+                _lobbyState.update {
+                    it.copy(
+                        joinedRoom = null,
+                        assignedClientPlayerId = null,
+                        wifiErrorBn = err
+                    )
                 }
+            }
+        )
+    }
+
+    fun joinWifiByIp(ipAddress: String, portText: String) {
+        val cleanIp = ipAddress.trim()
+        val port = portText.trim().toIntOrNull()
+        if (cleanIp.isBlank() || port == null || port !in 1..65535) {
+            _lobbyState.update { it.copy(wifiErrorBn = "সঠিক IP ঠিকানা ও পোর্ট লিখুন।") }
+            return
+        }
+        val syntheticRoom = DiscoveredWifiRoom(
+            serviceName = "manual_${cleanIp}_$port",
+            roomName = "সরাসরি সংযোগ ($cleanIp)",
+            hostName = "হোস্ট",
+            hostAddress = cleanIp,
+            port = port,
+            joinedPlayers = 1,
+            inGame = false
+        )
+        joinWifiRoom(syntheticRoom)
+    }
+
+    fun leaveJoinedRoom() {
+        wifiManager.disconnectFromHost()
+        _lobbyState.update {
+            it.copy(
+                joinedRoom = null,
+                assignedClientPlayerId = null,
+                wifiSeats = emptyList(),
+                wifiErrorBn = null
             )
+        }
+        if (_lobbyState.value.gameMode == GameMode.JOIN_WIFI) {
+            startRoomDiscovery()
         }
     }
 
     // -------------------------------------------------------------------------
-    // Game Start & Exit
+    // Host & Client Message Handling
+    // -------------------------------------------------------------------------
+
+    private fun handleClientEnvelope(env: ClientEnvelope, sendReply: (HostEnvelope) -> Unit) {
+        val lobby = _lobbyState.value
+        val activeGame = _gameState.value
+
+        when (env.type) {
+            ClientMessageType.JOIN_REQUEST -> {
+                // Reconnect mid-game?
+                if (activeGame != null && activeGame.wifiRole == WifiSessionRole.HOST) {
+                    val existing = activeGame.players.firstOrNull {
+                        !it.isBot && it.clientId == env.clientId
+                    }
+                    if (existing != null) {
+                        updatePlayer(existing.id) {
+                            it.copy(connectionStatus = ConnectionStatus.CONNECTED)
+                        }
+                        addLog("${existing.name} পুনরায় Wi-Fi-এ সংযুক্ত হয়েছেন!", MoneyGainGreen)
+                        val refreshed = _gameState.value ?: return
+                        sendReply(
+                            HostEnvelope(
+                                type = HostMessageType.JOIN_ACCEPTED,
+                                assignedSeatIndex = existing.id,
+                                clientId = env.clientId,
+                                state = refreshed.toDto()
+                            )
+                        )
+                        broadcastHostStateIfNeeded()
+                        return
+                    }
+                    sendReply(
+                        HostEnvelope(
+                            type = HostMessageType.JOIN_REJECTED,
+                            reasonBn = "খেলা ইতিমধ্যেই শুরু হয়ে গেছে।"
+                        )
+                    )
+                    return
+                }
+
+                if (!lobby.isHostingRoom) {
+                    sendReply(HostEnvelope(type = HostMessageType.JOIN_REJECTED, reasonBn = "রুমটি এখন খোলা নেই।"))
+                    return
+                }
+
+                val existingSeat = lobby.wifiSeats.firstOrNull { it.clientId == env.clientId }
+                if (existingSeat != null) {
+                    sendReply(
+                        HostEnvelope(
+                            type = HostMessageType.JOIN_ACCEPTED,
+                            assignedSeatIndex = existingSeat.seatIndex,
+                            clientId = env.clientId
+                        )
+                    )
+                    broadcastHostLobbySync()
+                    return
+                }
+
+                if (lobby.wifiSeats.size >= 6) {
+                    sendReply(HostEnvelope(type = HostMessageType.JOIN_REJECTED, reasonBn = "রুম পূর্ণ (সর্বোচ্চ ৬ জন)।"))
+                    return
+                }
+
+                val usedPets = lobby.wifiSeats.map { it.pet }.toSet()
+                val usedColors = lobby.wifiSeats.map { it.colorOption }.toSet()
+                val reqPet = runCatching { PetType.valueOf(env.petName) }.getOrNull()
+                val reqColor = runCatching { PlayerColorOption.valueOf(env.colorName) }.getOrNull()
+
+                val assignedPet = if (reqPet != null && reqPet !in usedPets) reqPet
+                else PetType.entries.firstOrNull { it !in usedPets } ?: PetType.BIRD
+
+                val assignedColor = if (reqColor != null && reqColor !in usedColors) reqColor
+                else PlayerColorOption.entries.firstOrNull { it !in usedColors } ?: PlayerColorOption.CORAL
+
+                val newSeatIdx = lobby.wifiSeats.size
+                val cleanName = env.playerName.trim().ifBlank { "খেলোয়াড় ${newSeatIdx + 1}" }.take(14)
+                val newSeat = PlayerSeatConfig(
+                    seatIndex = newSeatIdx,
+                    name = cleanName,
+                    isBot = false,
+                    pet = assignedPet,
+                    colorOption = assignedColor,
+                    clientId = env.clientId,
+                    connectionStatus = ConnectionStatus.CONNECTED
+                )
+                _lobbyState.update { it.copy(wifiSeats = it.wifiSeats + newSeat) }
+                sendReply(
+                    HostEnvelope(
+                        type = HostMessageType.JOIN_ACCEPTED,
+                        assignedSeatIndex = newSeatIdx,
+                        clientId = env.clientId
+                    )
+                )
+                broadcastHostLobbySync()
+            }
+
+            ClientMessageType.PROFILE_UPDATE -> {
+                if (activeGame != null || !lobby.isHostingRoom) return
+                val targetSeat = lobby.wifiSeats.firstOrNull { it.clientId == env.clientId } ?: return
+                val reqPet = runCatching { PetType.valueOf(env.petName) }.getOrNull()
+                val reqColor = runCatching { PlayerColorOption.valueOf(env.colorName) }.getOrNull()
+
+                val petFree = reqPet != null && lobby.wifiSeats.none { it.seatIndex != targetSeat.seatIndex && it.pet == reqPet }
+                val colorFree = reqColor != null && lobby.wifiSeats.none { it.seatIndex != targetSeat.seatIndex && it.colorOption == reqColor }
+
+                val updatedSeats = lobby.wifiSeats.map { s ->
+                    if (s.seatIndex == targetSeat.seatIndex) {
+                        s.copy(
+                            name = env.playerName.trim().ifBlank { s.name }.take(14),
+                            pet = if (petFree) reqPet!! else s.pet,
+                            colorOption = if (colorFree) reqColor!! else s.colorOption
+                        )
+                    } else s
+                }
+                _lobbyState.update { it.copy(wifiSeats = updatedSeats) }
+                broadcastHostLobbySync()
+            }
+
+            ClientMessageType.CLIENT_ACTION -> {
+                val game = activeGame ?: return
+                if (game.wifiRole != WifiSessionRole.HOST || game.isHostPaused) return
+                val actionId = env.actionId
+                if (actionId.isNotBlank()) {
+                    if (processedActionIds.contains(actionId)) return
+                    processedActionIds.add(actionId)
+                    if (processedActionIds.size > 500) {
+                        val first = processedActionIds.firstOrNull()
+                        if (first != null) processedActionIds.remove(first)
+                    }
+                }
+                val sender = game.players.firstOrNull { !it.isBot && it.clientId == env.clientId } ?: return
+                if (sender.isBankrupt) return
+
+                processAuthorizedAction(sender.id, env)
+            }
+
+            ClientMessageType.PING -> Unit
+        }
+    }
+
+    private fun processAuthorizedAction(senderId: Int, env: ClientEnvelope) {
+        val s = _gameState.value ?: return
+        val actionType = env.actionType ?: return
+        when (actionType) {
+            RemoteActionType.ROLL_DICE -> {
+                if (s.activePlayer?.id == senderId) performRollDice()
+            }
+            RemoteActionType.END_TURN -> {
+                if (s.activePlayer?.id == senderId) performEndTurn()
+            }
+            RemoteActionType.BUY_PROPERTY -> {
+                if (s.pendingBuy?.playerId == senderId) performBuyPendingProperty()
+            }
+            RemoteActionType.SKIP_BUY -> {
+                if (s.pendingBuy?.playerId == senderId) performSkipPendingBuy(startAuction = true)
+            }
+            RemoteActionType.AUCTION_BID -> {
+                if (s.auction?.currentBidderId == senderId) {
+                    performPlaceAuctionBid(env.amount ?: 20)
+                }
+            }
+            RemoteActionType.AUCTION_PASS -> {
+                if (s.auction?.currentBidderId == senderId) performPassAuctionBid()
+            }
+            RemoteActionType.ACK_CARD -> {
+                if (s.drawnCard?.playerId == senderId) performAcknowledgeDrawnCard()
+            }
+            RemoteActionType.PAY_BAIL -> {
+                if (s.activePlayer?.id == senderId) performPayJailBail()
+            }
+            RemoteActionType.USE_JAIL_FREE -> {
+                if (s.activePlayer?.id == senderId) performUseJailFreeCard()
+            }
+            RemoteActionType.BUILD_HOUSE -> {
+                val idx = env.tileIndex ?: return
+                if (s.activePlayer?.id == senderId) performBuildHouse(idx)
+            }
+            RemoteActionType.SELL_HOUSE -> {
+                val idx = env.tileIndex ?: return
+                if (s.activePlayer?.id == senderId) performSellHouse(idx)
+            }
+            RemoteActionType.MORTGAGE -> {
+                val idx = env.tileIndex ?: return
+                if (s.activePlayer?.id == senderId) performMortgageProperty(idx)
+            }
+            RemoteActionType.REDEEM -> {
+                val idx = env.tileIndex ?: return
+                if (s.activePlayer?.id == senderId) performRedeemProperty(idx)
+            }
+            RemoteActionType.SELL_TO_BANK -> {
+                val idx = env.tileIndex ?: return
+                if (s.activePlayer?.id == senderId) performSellPropertyToBank(idx)
+            }
+            RemoteActionType.PROPOSE_TRADE -> {
+                val offer = env.tradeOffer?.toDomain() ?: return
+                if (s.activePlayer?.id == senderId && offer.fromPlayerId == senderId) {
+                    performProposeTrade(offer)
+                }
+            }
+            RemoteActionType.RESPOND_TRADE -> {
+                if (s.pendingTrade?.toPlayerId == senderId) {
+                    performRespondToTrade(env.acceptTrade == true)
+                }
+            }
+            RemoteActionType.DISMISS_BIG_EVENT -> Unit
+        }
+    }
+
+    private fun handleClientDisconnected(clientId: String) {
+        val activeGame = _gameState.value
+        if (activeGame != null && activeGame.wifiRole == WifiSessionRole.HOST) {
+            val target = activeGame.players.firstOrNull { !it.isBot && it.clientId == clientId } ?: return
+            if (target.connectionStatus != ConnectionStatus.DISCONNECTED) {
+                updatePlayer(target.id) { it.copy(connectionStatus = ConnectionStatus.DISCONNECTED) }
+                addLog("${target.name}-এর সংযোগ বিচ্ছিন্ন হয়েছে (সম্পত্তি সংরক্ষিত)।", InfoAmber)
+                _gameState.value?.let { matchStorage.saveHostMatch(it) }
+                broadcastHostStateIfNeeded()
+            }
+            return
+        }
+
+        val lobby = _lobbyState.value
+        if (lobby.isHostingRoom) {
+            val updated = lobby.wifiSeats.filterNot { it.clientId == clientId }
+                .mapIndexed { i, s -> s.copy(seatIndex = i) }
+            if (updated.size != lobby.wifiSeats.size) {
+                _lobbyState.update { it.copy(wifiSeats = updated) }
+                broadcastHostLobbySync()
+            }
+        }
+    }
+
+    private fun handleHostEnvelope(env: HostEnvelope) {
+        when (env.type) {
+            HostMessageType.JOIN_ACCEPTED -> {
+                val seatId = env.assignedSeatIndex ?: 0
+                _lobbyState.update {
+                    it.copy(
+                        assignedClientPlayerId = seatId,
+                        wifiErrorBn = null
+                    )
+                }
+                env.state?.let { dto ->
+                    val curSel = _gameState.value?.selectedTileIndex
+                    _gameState.value = dto.toDomain(
+                        localPlayerId = seatId,
+                        wifiRole = WifiSessionRole.CLIENT,
+                        soundEnabled = _lobbyState.value.soundEnabled,
+                        selectedTileIndex = curSel
+                    )
+                }
+            }
+            HostMessageType.JOIN_REJECTED -> {
+                wifiManager.disconnectFromHost()
+                _lobbyState.update {
+                    it.copy(
+                        joinedRoom = null,
+                        assignedClientPlayerId = null,
+                        wifiErrorBn = env.reasonBn ?: "রুমে যোগ দেওয়া যায়নি।"
+                    )
+                }
+            }
+            HostMessageType.LOBBY_SYNC -> {
+                val dto = env.lobby ?: return
+                val seats = dto.seats.map { it.toDomain() }
+                val mySeat = seats.firstOrNull { it.clientId == _lobbyState.value.localClientId }
+                _lobbyState.update { lobby ->
+                    lobby.copy(
+                        wifiSeats = seats,
+                        assignedClientPlayerId = mySeat?.seatIndex ?: lobby.assignedClientPlayerId,
+                        localPet = mySeat?.pet ?: lobby.localPet,
+                        localColor = mySeat?.colorOption ?: lobby.localColor,
+                        startingCash = dto.startingCash,
+                        roundLimit = dto.roundLimit,
+                        targetNetWorth = dto.targetNetWorth,
+                        winCondition = runCatching { WinConditionType.valueOf(dto.winConditionName) }.getOrDefault(lobby.winCondition),
+                        taxRule = runCatching { TaxRule.valueOf(dto.taxRuleName) }.getOrDefault(lobby.taxRule),
+                        aiDifficulty = runCatching { AiDifficulty.valueOf(dto.aiDifficultyName) }.getOrDefault(lobby.aiDifficulty),
+                        gameSpeed = runCatching { GameSpeed.valueOf(dto.gameSpeedName) }.getOrDefault(lobby.gameSpeed)
+                    )
+                }
+            }
+            HostMessageType.STATE_SYNC -> {
+                val dto = env.state ?: return
+                val lobby = _lobbyState.value
+                val seatId = lobby.assignedClientPlayerId
+                    ?: dto.players.firstOrNull { it.clientId == lobby.localClientId }?.id
+                    ?: 0
+                val prev = _gameState.value
+                val next = dto.toDomain(
+                    localPlayerId = seatId,
+                    wifiRole = WifiSessionRole.CLIENT,
+                    soundEnabled = lobby.soundEnabled,
+                    selectedTileIndex = prev?.selectedTileIndex
+                )
+                playClientDiffFeedback(prev, next)
+                _gameState.value = next
+            }
+            HostMessageType.HOST_PAUSED -> {
+                val dto = env.state
+                if (dto != null) {
+                    val seatId = _lobbyState.value.assignedClientPlayerId ?: 0
+                    _gameState.value = dto.toDomain(
+                        localPlayerId = seatId,
+                        wifiRole = WifiSessionRole.CLIENT,
+                        soundEnabled = _lobbyState.value.soundEnabled,
+                        selectedTileIndex = _gameState.value?.selectedTileIndex
+                    ).copy(isHostPaused = true)
+                } else {
+                    _gameState.update { it?.copy(isHostPaused = env.paused ?: true) }
+                }
+            }
+        }
+    }
+
+    private fun playClientDiffFeedback(prev: GameState?, next: GameState) {
+        if (!soundOn() || prev == null) return
+        if (prev.turnPhase != TurnPhase.ROLLING_DICE && next.turnPhase == TurnPhase.ROLLING_DICE) {
+            SoundEffects.playDiceRoll(true)
+        } else if (next.lastMovePath.size > prev.lastMovePath.size) {
+            SoundEffects.playStep(true)
+        } else if (prev.drawnCard == null && next.drawnCard != null) {
+            SoundEffects.playCardFlip(true)
+        } else if (next.activeBigEvent != null && next.activeBigEvent.id != prev.activeBigEvent?.id) {
+            if (next.activeBigEvent.isGain == true) SoundEffects.playCoinGain(true)
+            else if (next.activeBigEvent.type == BigEventType.GO_TO_JAIL) SoundEffects.playJail(true)
+            else SoundEffects.playCoinLoss(true)
+        }
+    }
+
+    private fun handleDisconnectedFromHost(reason: String) {
+        if (_gameState.value != null && _gameState.value?.wifiRole == WifiSessionRole.CLIENT) {
+            _gameState.update {
+                it?.copy(
+                    hostDisconnected = true,
+                    statusBannerBn = reason
+                )
+            }
+        } else {
+            _lobbyState.update {
+                it.copy(
+                    joinedRoom = null,
+                    assignedClientPlayerId = null,
+                    wifiSeats = emptyList(),
+                    wifiErrorBn = reason
+                )
+            }
+        }
+    }
+
+    private fun broadcastHostStateIfNeeded() {
+        val s = _gameState.value ?: return
+        if (s.wifiRole != WifiSessionRole.HOST) return
+        wifiManager.broadcastToAllClients(HostEnvelope(type = HostMessageType.STATE_SYNC, state = s.toDto()))
+        if (s.turnPhase == TurnPhase.WAITING_ROLL ||
+            s.turnPhase == TurnPhase.TURN_READY_TO_END ||
+            s.turnPhase == TurnPhase.AWAITING_BUY_DECISION ||
+            s.turnPhase == TurnPhase.GAME_OVER
+        ) {
+            matchStorage.saveHostMatch(s)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Game Start, Host Pause/Resume & Exit
     // -------------------------------------------------------------------------
 
     fun startGame() {
+        val lobby = _lobbyState.value
+        if (lobby.gameMode == GameMode.HOST_WIFI) {
+            startHostedWifiGame()
+            return
+        }
+        startSoloGame()
+    }
+
+    fun startSoloGame() {
         cancelActiveJobs()
         val lobby = _lobbyState.value
-        val players = lobby.seats.mapIndexed { idx, seat ->
+        val humanName = lobby.localPlayerName.ifBlank { "আপনি" }
+        val humanPlayer = PlayerState(
+            id = 0,
+            name = humanName,
+            isBot = false,
+            pet = lobby.localPet,
+            colorOption = lobby.localColor,
+            cash = lobby.startingCash,
+            position = 0,
+            clientId = lobby.localClientId,
+            connectionStatus = ConnectionStatus.CONNECTED
+        )
+
+        val remainingPets = PetType.entries.filter { it != lobby.localPet }
+        val remainingColors = PlayerColorOption.entries.filter { it != lobby.localColor }
+        val bots = (0 until lobby.botCount.coerceIn(1, 5)).map { idx ->
+            PlayerState(
+                id = idx + 1,
+                name = "বট ${idx + 1}",
+                isBot = true,
+                pet = remainingPets[idx % remainingPets.size],
+                colorOption = remainingColors[idx % remainingColors.size],
+                cash = lobby.startingCash,
+                position = 0,
+                clientId = "",
+                connectionStatus = ConnectionStatus.BOT_CONTROLLED
+            )
+        }
+
+        val players = listOf(humanPlayer) + bots
+        _gameState.value = GameState(
+            players = players,
+            fortuneDeck = BoardData.fortuneCards.shuffled(),
+            chanceDeck = BoardData.chanceCards.shuffled(),
+            statusBannerBn = "${humanPlayer.name}-এর চাল — ছক্কা চালুন!",
+            logs = listOf(
+                newLog(
+                    "সোলো খেলা শুরু! প্রত্যেকে ${GameEngine.formatTaka(lobby.startingCash)} নিয়ে যাত্রা শুরু করলেন।",
+                    GoldBright,
+                    1
+                )
+            ),
+            gameMode = GameMode.SOLO_VS_AI,
+            aiDifficulty = lobby.aiDifficulty,
+            winCondition = lobby.winCondition,
+            roundLimit = lobby.roundLimit,
+            targetNetWorth = lobby.targetNetWorth,
+            taxRule = lobby.taxRule,
+            soundEnabled = lobby.soundEnabled,
+            gameSpeed = lobby.gameSpeed,
+            localPlayerId = 0,
+            wifiRole = WifiSessionRole.NONE
+        )
+        pendingDoubleStationRent = false
+        scheduleAiTurnIfNeeded()
+    }
+
+    fun startHostedWifiGame() {
+        val lobby = _lobbyState.value
+        if (!lobby.isHostingRoom || lobby.wifiSeats.size < 2) {
+            _lobbyState.update { it.copy(wifiErrorBn = "কমপক্ষে ২ জন খেলোয়াড় (মানুষ বা বট) প্রয়োজন।") }
+            return
+        }
+        cancelActiveJobs()
+        processedActionIds.clear()
+
+        val players = lobby.wifiSeats.mapIndexed { idx, seat ->
             PlayerState(
                 id = idx,
                 name = seat.name.ifBlank { if (seat.isBot) "বট $idx" else "খেলোয়াড় ${idx + 1}" },
@@ -214,38 +891,162 @@ class GameViewModel : ViewModel() {
                 pet = seat.pet,
                 colorOption = seat.colorOption,
                 cash = lobby.startingCash,
-                position = 0
+                position = 0,
+                clientId = seat.clientId,
+                connectionStatus = if (seat.isBot) ConnectionStatus.BOT_CONTROLLED else seat.connectionStatus
             )
         }
         val firstPlayerName = players.firstOrNull()?.name.orEmpty()
-        _gameState.value = GameState(
+        val initial = GameState(
             players = players,
             fortuneDeck = BoardData.fortuneCards.shuffled(),
             chanceDeck = BoardData.chanceCards.shuffled(),
             statusBannerBn = "$firstPlayerName-এর চাল — ছক্কা চালুন!",
             logs = listOf(
                 newLog(
-                    "খেলা শুরু হয়েছে! প্রত্যেকে ${GameEngine.formatTaka(lobby.startingCash)} নিয়ে যাত্রা শুরু করলেন।",
+                    "Wi-Fi খেলা শুরু! প্রত্যেকে ${GameEngine.formatTaka(lobby.startingCash)} নিয়ে যাত্রা শুরু করলেন।",
                     GoldBright,
                     1
                 )
             ),
-            gameMode = lobby.gameMode,
+            gameMode = GameMode.HOST_WIFI,
             aiDifficulty = lobby.aiDifficulty,
             winCondition = lobby.winCondition,
             roundLimit = lobby.roundLimit,
             targetNetWorth = lobby.targetNetWorth,
             taxRule = lobby.taxRule,
             soundEnabled = lobby.soundEnabled,
-            gameSpeed = lobby.gameSpeed
+            gameSpeed = lobby.gameSpeed,
+            localPlayerId = 0,
+            wifiRole = WifiSessionRole.HOST
         )
+        _gameState.value = initial
         pendingDoubleStationRent = false
+        matchStorage.saveHostMatch(initial)
+        _lobbyState.update { it.copy(hasSavedHostMatch = true) }
+        broadcastHostLobbySync()
+        broadcastHostStateIfNeeded()
         scheduleAiTurnIfNeeded()
+    }
+
+    fun pauseAndSaveHostMatch() {
+        val current = _gameState.value ?: return
+        if (current.wifiRole != WifiSessionRole.HOST) return
+        cancelActiveJobs()
+        val paused = current.copy(
+            isHostPaused = true,
+            statusBannerBn = "হোস্ট খেলা সাময়িকভাবে বিরতি ও সংরক্ষণ করেছেন।"
+        )
+        matchStorage.saveHostMatch(paused)
+        _gameState.value = paused
+        _lobbyState.update { it.copy(hasSavedHostMatch = true) }
+        wifiManager.broadcastToAllClients(
+            HostEnvelope(
+                type = HostMessageType.HOST_PAUSED,
+                paused = true,
+                state = paused.toDto()
+            )
+        )
+    }
+
+    fun resumePausedHostMatch() {
+        val current = _gameState.value ?: return
+        if (current.wifiRole != WifiSessionRole.HOST) return
+        val resumed = current.copy(
+            isHostPaused = false,
+            statusBannerBn = "${current.activePlayer?.name.orEmpty()}-এর চাল!"
+        )
+        _gameState.value = resumed
+        broadcastHostStateIfNeeded()
+        scheduleAiTurnIfNeeded()
+    }
+
+    fun resumeSavedHostMatch() {
+        val loaded = matchStorage.loadHostMatch(soundOn()) ?: return
+        cancelActiveJobs()
+        processedActionIds.clear()
+
+        val lobby = _lobbyState.value
+        val hostName = loaded.players.firstOrNull()?.name ?: lobby.localPlayerName.ifBlank { "হোস্ট" }
+        val room = lobby.roomName.ifBlank { "$hostName-এর রুম" }
+
+        // Ensure remote seats start DISCONNECTED until they reconnect by clientId
+        val adjusted = loaded.copy(
+            players = loaded.players.map { p ->
+                if (p.id == 0) p.copy(connectionStatus = ConnectionStatus.CONNECTED)
+                else if (p.isBot) p.copy(connectionStatus = ConnectionStatus.BOT_CONTROLLED)
+                else p.copy(connectionStatus = ConnectionStatus.DISCONNECTED)
+            },
+            isHostPaused = false,
+            hostDisconnected = false,
+            statusBannerBn = "সংরক্ষিত খেলা পুনরায় শুরু হয়েছে!"
+        )
+        _gameState.value = adjusted
+
+        if (!lobby.isHostingRoom) {
+            wifiManager.startHosting(
+                roomName = room,
+                hostName = hostName,
+                joinedCount = adjusted.players.size,
+                onStarted = { ip, port ->
+                    _lobbyState.update {
+                        it.copy(
+                            gameMode = GameMode.HOST_WIFI,
+                            isHostingRoom = true,
+                            hostIpAddress = ip,
+                            hostPort = port
+                        )
+                    }
+                    broadcastHostStateIfNeeded()
+                },
+                onError = { err ->
+                    _lobbyState.update { it.copy(wifiErrorBn = err) }
+                }
+            )
+        } else {
+            broadcastHostStateIfNeeded()
+        }
+        scheduleAiTurnIfNeeded()
+    }
+
+    fun takeOverDisconnectedPlayerWithBot(playerId: Int) {
+        val current = _gameState.value ?: return
+        if (current.wifiRole != WifiSessionRole.HOST) return
+        val target = current.players.getOrNull(playerId) ?: return
+        if (target.isBot || target.id == current.localPlayerId) return
+
+        updatePlayer(playerId) {
+            it.copy(isBot = true, connectionStatus = ConnectionStatus.BOT_CONTROLLED)
+        }
+        addLog("${target.name}-এর সংযোগ না থাকায় এআই বট দায়িত্ব নিয়েছে।", InfoAmber)
+        broadcastHostStateIfNeeded()
+        scheduleAiTurnIfNeeded()
+        maybeRunAiAuctionStep()
     }
 
     fun returnToLobby() {
         cancelActiveJobs()
+        val current = _gameState.value
+        if (current?.wifiRole == WifiSessionRole.HOST) {
+            if (current.turnPhase != TurnPhase.GAME_OVER) {
+                matchStorage.saveHostMatch(current)
+            }
+            wifiManager.stopHosting()
+        } else if (current?.wifiRole == WifiSessionRole.CLIENT) {
+            wifiManager.disconnectFromHost()
+        }
         _gameState.value = null
+        _lobbyState.update {
+            it.copy(
+                isHostingRoom = false,
+                hostIpAddress = "",
+                hostPort = 0,
+                joinedRoom = null,
+                assignedClientPlayerId = null,
+                wifiSeats = emptyList(),
+                hasSavedHostMatch = matchStorage.hasSavedHostMatch()
+            )
+        }
     }
 
     fun toggleSound() {
@@ -264,10 +1065,227 @@ class GameViewModel : ViewModel() {
     }
 
     // -------------------------------------------------------------------------
-    // Core Turn Flow (Double-Dice Safe)
+    // Public Player Action Dispatchers (Local or Client -> Host)
     // -------------------------------------------------------------------------
 
+    private fun sendClientAction(
+        type: RemoteActionType,
+        tileIndex: Int? = null,
+        amount: Int? = null,
+        acceptTrade: Boolean? = null,
+        tradeOffer: TradeOffer? = null
+    ) {
+        wifiManager.sendToHost(
+            ClientEnvelope(
+                type = ClientMessageType.CLIENT_ACTION,
+                clientId = _lobbyState.value.localClientId,
+                actionId = UUID.randomUUID().toString(),
+                actionType = type,
+                tileIndex = tileIndex,
+                amount = amount,
+                acceptTrade = acceptTrade,
+                tradeOffer = tradeOffer?.toDto()
+            )
+        )
+    }
+
     fun rollDice() {
+        val s = _gameState.value ?: return
+        if (s.isHostPaused || s.hostDisconnected) return
+        val active = s.activePlayer ?: return
+        if (active.id != s.localPlayerId || active.isBot) return
+        if (s.wifiRole == WifiSessionRole.CLIENT) {
+            sendClientAction(RemoteActionType.ROLL_DICE)
+            return
+        }
+        performRollDice()
+    }
+
+    fun endTurn() {
+        val s = _gameState.value ?: return
+        if (s.isHostPaused || s.hostDisconnected) return
+        val active = s.activePlayer ?: return
+        if (active.id != s.localPlayerId || active.isBot) return
+        if (s.wifiRole == WifiSessionRole.CLIENT) {
+            sendClientAction(RemoteActionType.END_TURN)
+            return
+        }
+        performEndTurn()
+    }
+
+    fun buyPendingProperty() {
+        val s = _gameState.value ?: return
+        if (s.isHostPaused || s.hostDisconnected) return
+        val pending = s.pendingBuy ?: return
+        if (pending.playerId != s.localPlayerId) return
+        if (s.wifiRole == WifiSessionRole.CLIENT) {
+            sendClientAction(RemoteActionType.BUY_PROPERTY)
+            return
+        }
+        performBuyPendingProperty()
+    }
+
+    fun skipPendingBuy(startAuction: Boolean = true) {
+        val s = _gameState.value ?: return
+        if (s.isHostPaused || s.hostDisconnected) return
+        val pending = s.pendingBuy ?: return
+        if (pending.playerId != s.localPlayerId) return
+        if (s.wifiRole == WifiSessionRole.CLIENT) {
+            sendClientAction(RemoteActionType.SKIP_BUY)
+            return
+        }
+        performSkipPendingBuy(startAuction)
+    }
+
+    fun placeAuctionBid(increment: Int) {
+        val s = _gameState.value ?: return
+        if (s.isHostPaused || s.hostDisconnected) return
+        val auc = s.auction ?: return
+        if (auc.currentBidderId != s.localPlayerId) return
+        if (s.wifiRole == WifiSessionRole.CLIENT) {
+            sendClientAction(RemoteActionType.AUCTION_BID, amount = increment)
+            return
+        }
+        performPlaceAuctionBid(increment)
+    }
+
+    fun passAuctionBid() {
+        val s = _gameState.value ?: return
+        if (s.isHostPaused || s.hostDisconnected) return
+        val auc = s.auction ?: return
+        if (auc.currentBidderId != s.localPlayerId) return
+        if (s.wifiRole == WifiSessionRole.CLIENT) {
+            sendClientAction(RemoteActionType.AUCTION_PASS)
+            return
+        }
+        performPassAuctionBid()
+    }
+
+    fun acknowledgeDrawnCard() {
+        val s = _gameState.value ?: return
+        if (s.isHostPaused || s.hostDisconnected) return
+        val drawn = s.drawnCard ?: return
+        if (drawn.playerId != s.localPlayerId) return
+        if (s.wifiRole == WifiSessionRole.CLIENT) {
+            sendClientAction(RemoteActionType.ACK_CARD)
+            return
+        }
+        performAcknowledgeDrawnCard()
+    }
+
+    fun payJailBail() {
+        val s = _gameState.value ?: return
+        if (s.isHostPaused || s.hostDisconnected) return
+        val active = s.activePlayer ?: return
+        if (active.id != s.localPlayerId) return
+        if (s.wifiRole == WifiSessionRole.CLIENT) {
+            sendClientAction(RemoteActionType.PAY_BAIL)
+            return
+        }
+        performPayJailBail()
+    }
+
+    fun useJailFreeCard() {
+        val s = _gameState.value ?: return
+        if (s.isHostPaused || s.hostDisconnected) return
+        val active = s.activePlayer ?: return
+        if (active.id != s.localPlayerId) return
+        if (s.wifiRole == WifiSessionRole.CLIENT) {
+            sendClientAction(RemoteActionType.USE_JAIL_FREE)
+            return
+        }
+        performUseJailFreeCard()
+    }
+
+    fun buildHouse(tileIndex: Int) {
+        val s = _gameState.value ?: return
+        if (s.isHostPaused || s.hostDisconnected) return
+        val active = s.activePlayer ?: return
+        if (active.id != s.localPlayerId) return
+        if (s.wifiRole == WifiSessionRole.CLIENT) {
+            sendClientAction(RemoteActionType.BUILD_HOUSE, tileIndex = tileIndex)
+            return
+        }
+        performBuildHouse(tileIndex)
+    }
+
+    fun sellHouse(tileIndex: Int) {
+        val s = _gameState.value ?: return
+        if (s.isHostPaused || s.hostDisconnected) return
+        val active = s.activePlayer ?: return
+        if (active.id != s.localPlayerId) return
+        if (s.wifiRole == WifiSessionRole.CLIENT) {
+            sendClientAction(RemoteActionType.SELL_HOUSE, tileIndex = tileIndex)
+            return
+        }
+        performSellHouse(tileIndex)
+    }
+
+    fun mortgageProperty(tileIndex: Int) {
+        val s = _gameState.value ?: return
+        if (s.isHostPaused || s.hostDisconnected) return
+        val active = s.activePlayer ?: return
+        if (active.id != s.localPlayerId) return
+        if (s.wifiRole == WifiSessionRole.CLIENT) {
+            sendClientAction(RemoteActionType.MORTGAGE, tileIndex = tileIndex)
+            return
+        }
+        performMortgageProperty(tileIndex)
+    }
+
+    fun redeemProperty(tileIndex: Int) {
+        val s = _gameState.value ?: return
+        if (s.isHostPaused || s.hostDisconnected) return
+        val active = s.activePlayer ?: return
+        if (active.id != s.localPlayerId) return
+        if (s.wifiRole == WifiSessionRole.CLIENT) {
+            sendClientAction(RemoteActionType.REDEEM, tileIndex = tileIndex)
+            return
+        }
+        performRedeemProperty(tileIndex)
+    }
+
+    fun sellPropertyToBank(tileIndex: Int) {
+        val s = _gameState.value ?: return
+        if (s.isHostPaused || s.hostDisconnected) return
+        val active = s.activePlayer ?: return
+        if (active.id != s.localPlayerId) return
+        if (s.wifiRole == WifiSessionRole.CLIENT) {
+            sendClientAction(RemoteActionType.SELL_TO_BANK, tileIndex = tileIndex)
+            return
+        }
+        performSellPropertyToBank(tileIndex)
+    }
+
+    fun proposeTrade(offer: TradeOffer) {
+        val s = _gameState.value ?: return
+        if (s.isHostPaused || s.hostDisconnected) return
+        val active = s.activePlayer ?: return
+        if (active.id != s.localPlayerId || offer.fromPlayerId != s.localPlayerId) return
+        if (s.wifiRole == WifiSessionRole.CLIENT) {
+            sendClientAction(RemoteActionType.PROPOSE_TRADE, tradeOffer = offer)
+            return
+        }
+        performProposeTrade(offer)
+    }
+
+    fun respondToTrade(accept: Boolean) {
+        val s = _gameState.value ?: return
+        if (s.isHostPaused || s.hostDisconnected) return
+        val offer = s.pendingTrade ?: return
+        if (offer.toPlayerId != s.localPlayerId) return
+        if (s.wifiRole == WifiSessionRole.CLIENT) {
+            sendClientAction(RemoteActionType.RESPOND_TRADE, acceptTrade = accept)
+            return
+        }
+        performRespondToTrade(accept)
+    }
+
+    // -------------------------------------------------------------------------
+    // Core Authoritative Game Loop (Solo & Host)
+    // -------------------------------------------------------------------------
+
+    private fun performRollDice() {
         val current = _gameState.value ?: return
         if (current.turnPhase != TurnPhase.WAITING_ROLL) return
         if (activeRollJob?.isActive == true) return
@@ -288,6 +1306,7 @@ class GameViewModel : ViewModel() {
                         statusBannerBn = "${active.name} ছক্কা চালছেন..."
                     )
                 }
+                broadcastHostStateIfNeeded()
                 delay(scaledDelay(680L, minMs = 240L, maxMs = 1500L))
 
                 val d1 = Random.nextInt(1, 7)
@@ -308,7 +1327,6 @@ class GameViewModel : ViewModel() {
                     SoundEffects.playDoubles(soundOn())
                 }
 
-                // 3 consecutive doubles -> Jail (safely resets doubles & bonus flags!)
                 if (nextDoublesCount >= 3) {
                     _gameState.update { s ->
                         s?.copy(
@@ -335,6 +1353,7 @@ class GameViewModel : ViewModel() {
                         )
                     }
                     activeRollJob = null
+                    broadcastHostStateIfNeeded()
                     scheduleAiTurnIfNeeded()
                     return@launch
                 }
@@ -363,6 +1382,7 @@ class GameViewModel : ViewModel() {
                     else "${player.name} ছক্কায় পেয়েছেন $total ($d1+$d2)।",
                     if (isDoubles) GoldBright else null
                 )
+                broadcastHostStateIfNeeded()
 
                 movePlayerStepByStep(player.id, total, forward = true)
                 activeRollJob = null
@@ -398,6 +1418,7 @@ class GameViewModel : ViewModel() {
                 badge = "মুক্তি"
             )
             addLog("ডাবল ($d1+$d2)! ${player.name} জেল থেকে মুক্ত হয়ে এগিয়ে যাচ্ছেন।", MoneyGainGreen)
+            broadcastHostStateIfNeeded()
             movePlayerStepByStep(player.id, total, forward = true)
             activeRollJob = null
             resolveCurrentTile(player.id, total)
@@ -408,6 +1429,7 @@ class GameViewModel : ViewModel() {
                 updatePlayer(player.id) { it.copy(inJail = false, jailTurns = 0) }
                 chargePlayerToBank(player.id, BoardData.JAIL_BAIL, "জেল জামিন", showPopup = true)
                 _gameState.update { it?.copy(die1 = d1, die2 = d2, doublesCount = 0, bonusTurnAvailable = false) }
+                broadcastHostStateIfNeeded()
                 movePlayerStepByStep(player.id, total, forward = true)
                 activeRollJob = null
                 resolveCurrentTile(player.id, total)
@@ -425,12 +1447,13 @@ class GameViewModel : ViewModel() {
                 }
                 addLog("${player.name} ($d1+$d2) ডাবল না পাওয়ায় জেলেই থাকলেন।")
                 activeRollJob = null
+                broadcastHostStateIfNeeded()
                 scheduleAiTurnIfNeeded()
             }
         }
     }
 
-    fun payJailBail() {
+    private fun performPayJailBail() {
         val s = _gameState.value ?: return
         val p = s.activePlayer ?: return
         if (!p.inJail || p.cash < BoardData.JAIL_BAIL) return
@@ -438,9 +1461,10 @@ class GameViewModel : ViewModel() {
         updatePlayer(p.id) { it.copy(inJail = false, jailTurns = 0) }
         addLog("${p.name} ৳50 জামিন দিয়ে জেল থেকে মুক্ত হলেন।", MoneyGainGreen)
         _gameState.update { it?.copy(statusBannerBn = "${p.name} মুক্ত! এখন ছক্কা চালুন।") }
+        broadcastHostStateIfNeeded()
     }
 
-    fun useJailFreeCard() {
+    private fun performUseJailFreeCard() {
         val s = _gameState.value ?: return
         val p = s.activePlayer ?: return
         if (!p.inJail || p.jailFreeCards <= 0) return
@@ -448,12 +1472,14 @@ class GameViewModel : ViewModel() {
         SoundEffects.playCoinGain(soundOn())
         addLog("${p.name} 'জেল মুক্তির পাস' ব্যবহার করে মুক্ত হলেন!", MoneyGainGreen)
         _gameState.update { it?.copy(statusBannerBn = "${p.name} মুক্ত! এখন ছক্কা চালুন।") }
+        broadcastHostStateIfNeeded()
     }
 
     private suspend fun movePlayerStepByStep(playerId: Int, steps: Int, forward: Boolean) {
         val startPos = _gameState.value?.players?.getOrNull(playerId)?.position ?: return
         val path = mutableListOf(startPos)
         _gameState.update { it?.copy(turnPhase = TurnPhase.MOVING_PET, lastMovePath = path) }
+        broadcastHostStateIfNeeded()
 
         val stepDelay = scaledDelay(170L, minMs = 70L, maxMs = 380L)
         repeat(steps) {
@@ -481,6 +1507,7 @@ class GameViewModel : ViewModel() {
                 )
                 addLog("$name শুরু/যাত্রা ঘর পার হয়ে ৳200 বেতন পেলেন!", MoneyGainGreen)
             }
+            broadcastHostStateIfNeeded()
         }
         delay(scaledDelay(140L, minMs = 60L, maxMs = 320L))
     }
@@ -495,6 +1522,7 @@ class GameViewModel : ViewModel() {
             val path = listOf(currentPos, targetPos)
             updatePlayer(playerId) { it.copy(position = targetPos) }
             _gameState.update { it?.copy(lastMovePath = path) }
+            broadcastHostStateIfNeeded()
             delay(scaledDelay(240L, minMs = 90L, maxMs = 500L))
         }
     }
@@ -518,6 +1546,7 @@ class GameViewModel : ViewModel() {
                         statusBannerBn = "${player.name} শুরু/যাত্রা ঘরে আছেন।"
                     )
                 }
+                broadcastHostStateIfNeeded()
                 scheduleAiTurnIfNeeded()
             }
             TileType.JAIL -> {
@@ -527,6 +1556,7 @@ class GameViewModel : ViewModel() {
                         statusBannerBn = "${player.name} জেল পরিদর্শন করছেন।"
                     )
                 }
+                broadcastHostStateIfNeeded()
                 scheduleAiTurnIfNeeded()
             }
             TileType.REST_HOUSE -> {
@@ -537,6 +1567,7 @@ class GameViewModel : ViewModel() {
                         statusBannerBn = "বিশ্রামাগার — নিরাপদ অবস্থান।"
                     )
                 }
+                broadcastHostStateIfNeeded()
                 scheduleAiTurnIfNeeded()
             }
             TileType.GO_TO_JAIL -> {
@@ -557,6 +1588,7 @@ class GameViewModel : ViewModel() {
                         statusBannerBn = "${player.name} সরাসরি জেলে গেলেন!"
                     )
                 }
+                broadcastHostStateIfNeeded()
                 scheduleAiTurnIfNeeded()
             }
             TileType.TAX -> {
@@ -590,6 +1622,7 @@ class GameViewModel : ViewModel() {
                             statusBannerBn = "${tile.nameBn} বিক্রির জন্য উপলব্ধ (${GameEngine.formatTaka(tile.price)})।"
                         )
                     }
+                    broadcastHostStateIfNeeded()
                     scheduleAiTurnIfNeeded()
                 } else if (own.ownerId == playerId) {
                     _gameState.update {
@@ -598,6 +1631,7 @@ class GameViewModel : ViewModel() {
                             statusBannerBn = "নিজের সম্পত্তি — ${tile.nameBn}।"
                         )
                     }
+                    broadcastHostStateIfNeeded()
                     scheduleAiTurnIfNeeded()
                 } else if (own.isMortgaged) {
                     addLog("${tile.nameBn} বন্ধক আছে — কোনো ভাড়া লাগছে না।")
@@ -607,6 +1641,7 @@ class GameViewModel : ViewModel() {
                             statusBannerBn = "${tile.nameBn} বন্ধক — ভাড়া মওকুফ।"
                         )
                     }
+                    broadcastHostStateIfNeeded()
                     scheduleAiTurnIfNeeded()
                 } else {
                     val hasUtilDiscount = tile.type == TileType.UTILITY && player.hasUtilityDiscount
@@ -658,7 +1693,7 @@ class GameViewModel : ViewModel() {
     // Property Buying & Auctions
     // -------------------------------------------------------------------------
 
-    fun buyPendingProperty() {
+    private fun performBuyPendingProperty() {
         val s = _gameState.value ?: return
         val pending = s.pendingBuy ?: return
         val player = s.players.getOrNull(pending.playerId) ?: return
@@ -684,10 +1719,11 @@ class GameViewModel : ViewModel() {
             badge = tile.colorGroup?.labelBn ?: "ক্রয়"
         )
         addLog("${player.name} ${GameEngine.formatTaka(tile.price)} দিয়ে ${tile.nameBn} কিনলেন!", MoneyGainGreen)
+        broadcastHostStateIfNeeded()
         checkVictoryOrScheduleAi()
     }
 
-    fun skipPendingBuy(startAuction: Boolean = true) {
+    private fun performSkipPendingBuy(startAuction: Boolean) {
         val s = _gameState.value ?: return
         val pending = s.pendingBuy ?: return
         val activeIds = GameEngine.activePlayers(s).map { it.id }
@@ -699,6 +1735,7 @@ class GameViewModel : ViewModel() {
                     statusBannerBn = "ক্রয় এড়িয়ে যাওয়া হয়েছে।"
                 )
             }
+            broadcastHostStateIfNeeded()
             scheduleAiTurnIfNeeded()
             return
         }
@@ -719,17 +1756,18 @@ class GameViewModel : ViewModel() {
                 statusBannerBn = "${tile.nameBn} — নিলাম চলছে!"
             )
         }
+        broadcastHostStateIfNeeded()
         maybeRunAiAuctionStep()
     }
 
-    fun placeAuctionBid(increment: Int) {
+    private fun performPlaceAuctionBid(increment: Int) {
         val s = _gameState.value ?: return
         val auc = s.auction ?: return
         val bidderId = auc.currentBidderId ?: return
         val bidder = s.players.getOrNull(bidderId) ?: return
         val newBid = if (auc.highestBidderId == null) auc.currentBid else auc.currentBid + increment
         if (bidder.cash < newBid) {
-            passAuctionBid()
+            performPassAuctionBid()
             return
         }
         val nextIdx = (auc.currentTurnBidderIndex + 1) % auc.activeBidderIds.size
@@ -743,6 +1781,7 @@ class GameViewModel : ViewModel() {
                 )
             )
         }
+        broadcastHostStateIfNeeded()
         if (auc.activeBidderIds.size == 1) {
             concludeAuction()
         } else {
@@ -750,7 +1789,7 @@ class GameViewModel : ViewModel() {
         }
     }
 
-    fun passAuctionBid() {
+    private fun performPassAuctionBid() {
         val s = _gameState.value ?: return
         val auc = s.auction ?: return
         val bidderId = auc.currentBidderId ?: return
@@ -768,6 +1807,7 @@ class GameViewModel : ViewModel() {
                 )
             )
         }
+        broadcastHostStateIfNeeded()
         maybeRunAiAuctionStep()
     }
 
@@ -809,12 +1849,14 @@ class GameViewModel : ViewModel() {
                 )
             }
         }
+        broadcastHostStateIfNeeded()
         checkVictoryOrScheduleAi()
     }
 
     private fun maybeRunAiAuctionStep() {
         aiAuctionJob?.cancel()
         val s = _gameState.value ?: return
+        if (s.isHostPaused) return
         val auc = s.auction ?: return
         val bidderId = auc.currentBidderId ?: return
         val bot = s.players.getOrNull(bidderId) ?: return
@@ -822,15 +1864,16 @@ class GameViewModel : ViewModel() {
         aiAuctionJob = viewModelScope.launch {
             delay(scaledDelay(520L, minMs = 180L, maxMs = 1300L))
             val latest = _gameState.value ?: return@launch
+            if (latest.isHostPaused) return@launch
             val latestAuc = latest.auction ?: return@launch
             if (latestAuc.currentBidderId != bidderId) return@launch
             val tile = latest.tiles[latestAuc.tileIndex]
             val maxBid = GameEngine.aiMaxAuctionBid(latest, bot, tile)
             val nextRequired = if (latestAuc.highestBidderId == null) latestAuc.currentBid else latestAuc.currentBid + 20
             if (nextRequired <= maxBid && nextRequired <= bot.cash) {
-                placeAuctionBid(20)
+                performPlaceAuctionBid(20)
             } else {
-                passAuctionBid()
+                performPassAuctionBid()
             }
         }
     }
@@ -857,10 +1900,11 @@ class GameViewModel : ViewModel() {
             )
         }
         addLog("${s.players[playerId].name} তুললেন '${top.titleBn}' (${deckType.labelBn})।", GoldBright)
+        broadcastHostStateIfNeeded()
         scheduleAiTurnIfNeeded()
     }
 
-    fun acknowledgeDrawnCard() {
+    private fun performAcknowledgeDrawnCard() {
         val s = _gameState.value ?: return
         val drawn = s.drawnCard ?: return
         val card = drawn.card
@@ -869,6 +1913,7 @@ class GameViewModel : ViewModel() {
 
         activeCardJob?.cancel()
         _gameState.update { it?.copy(drawnCard = null) }
+        broadcastHostStateIfNeeded()
 
         activeCardJob = viewModelScope.launch {
             try {
@@ -921,6 +1966,7 @@ class GameViewModel : ViewModel() {
                         movePlayerDirectlyTo(playerId, 0, awardStartBonus = true)
                         _gameState.update { it?.copy(turnPhase = TurnPhase.TURN_READY_TO_END) }
                         activeCardJob = null
+                        broadcastHostStateIfNeeded()
                         checkVictoryOrScheduleAi()
                     }
                     CardActionType.MOVE_TO_JAIL -> {
@@ -941,6 +1987,7 @@ class GameViewModel : ViewModel() {
                             )
                         }
                         activeCardJob = null
+                        broadcastHostStateIfNeeded()
                         scheduleAiTurnIfNeeded()
                     }
                     CardActionType.MOVE_TO_NEAREST_STATION -> {
@@ -971,6 +2018,7 @@ class GameViewModel : ViewModel() {
                         addLog("${player.name} একটি 'জেল মুক্তির পাস' পেলেন!", MoneyGainGreen)
                         _gameState.update { it?.copy(turnPhase = TurnPhase.TURN_READY_TO_END) }
                         activeCardJob = null
+                        broadcastHostStateIfNeeded()
                         scheduleAiTurnIfNeeded()
                     }
                     CardActionType.COLLECT_ALL -> {
@@ -992,6 +2040,7 @@ class GameViewModel : ViewModel() {
                         addLog("${player.name} প্রত্যেকের কাছ থেকে ${GameEngine.formatTaka(card.amount)} করে উপহার পেলেন!", MoneyGainGreen)
                         _gameState.update { it?.copy(turnPhase = TurnPhase.TURN_READY_TO_END) }
                         activeCardJob = null
+                        broadcastHostStateIfNeeded()
                         scheduleAiTurnIfNeeded()
                     }
                     CardActionType.UTILITY_BUFF -> {
@@ -1007,6 +2056,7 @@ class GameViewModel : ViewModel() {
                         addLog("${player.name} পরবর্তী বিদ্যুৎ/পানি ভাড়ায় ৫০% ছাড় পেলেন!", MoneyGainGreen)
                         _gameState.update { it?.copy(turnPhase = TurnPhase.TURN_READY_TO_END) }
                         activeCardJob = null
+                        broadcastHostStateIfNeeded()
                         scheduleAiTurnIfNeeded()
                     }
                 }
@@ -1022,7 +2072,7 @@ class GameViewModel : ViewModel() {
     // Building, Selling & Mortgage Actions
     // -------------------------------------------------------------------------
 
-    fun buildHouse(tileIndex: Int) {
+    private fun performBuildHouse(tileIndex: Int) {
         val s = _gameState.value ?: return
         val player = s.activePlayer ?: return
         if (!GameEngine.canBuildHouse(s, player.id, tileIndex)) return
@@ -1059,15 +2109,17 @@ class GameViewModel : ViewModel() {
             "${player.name} ${tile.nameBn}-এ একটি ${if (isHotel) "হোটেল" else "বাড়ি"} নির্মাণ করলেন।",
             MoneyGainGreen
         )
+        broadcastHostStateIfNeeded()
         viewModelScope.launch {
             delay(scaledDelay(900L, minMs = 450L, maxMs = 1900L))
             _gameState.update { state ->
                 state?.copy(buildEffects = state.buildEffects.filterNot { it.id == effectId })
             }
+            broadcastHostStateIfNeeded()
         }
     }
 
-    fun sellHouse(tileIndex: Int) {
+    private fun performSellHouse(tileIndex: Int) {
         val s = _gameState.value ?: return
         val player = s.activePlayer ?: return
         if (!GameEngine.canSellHouse(s, player.id, tileIndex)) return
@@ -1079,9 +2131,10 @@ class GameViewModel : ViewModel() {
             state?.copy(ownership = state.ownership + (tileIndex to own.copy(houses = own.houses - 1)))
         }
         addLog("${player.name} ${tile.nameBn}-এর একটি ${if (own.hasHotel) "হোটেল" else "বাড়ি"} বিক্রি করে ${GameEngine.formatTaka(refund)} পেলেন।")
+        broadcastHostStateIfNeeded()
     }
 
-    fun mortgageProperty(tileIndex: Int) {
+    private fun performMortgageProperty(tileIndex: Int) {
         val s = _gameState.value ?: return
         val player = s.activePlayer ?: return
         if (!GameEngine.canMortgage(s, player.id, tileIndex)) return
@@ -1092,9 +2145,10 @@ class GameViewModel : ViewModel() {
             state?.copy(ownership = state.ownership + (tileIndex to own.copy(isMortgaged = true)))
         }
         addLog("${player.name} ${tile.nameBn} বন্ধক রেখে ${GameEngine.formatTaka(tile.mortgageValue)} পেলেন।")
+        broadcastHostStateIfNeeded()
     }
 
-    fun redeemProperty(tileIndex: Int) {
+    private fun performRedeemProperty(tileIndex: Int) {
         val s = _gameState.value ?: return
         val player = s.activePlayer ?: return
         if (!GameEngine.canRedeem(s, player.id, tileIndex)) return
@@ -1105,9 +2159,10 @@ class GameViewModel : ViewModel() {
             state?.copy(ownership = state.ownership + (tileIndex to own.copy(isMortgaged = false)))
         }
         addLog("${player.name} ${GameEngine.formatTaka(tile.redeemCost)} দিয়ে ${tile.nameBn} বন্ধক মুক্ত করলেন।", MoneyGainGreen)
+        broadcastHostStateIfNeeded()
     }
 
-    fun sellPropertyToBank(tileIndex: Int) {
+    private fun performSellPropertyToBank(tileIndex: Int) {
         val s = _gameState.value ?: return
         val player = s.activePlayer ?: return
         if (!GameEngine.canSellPropertyToBank(s, player.id, tileIndex)) return
@@ -1119,13 +2174,14 @@ class GameViewModel : ViewModel() {
             state?.copy(ownership = state.ownership - tileIndex)
         }
         addLog("${player.name} ${tile.nameBn} ব্যাংকে বিক্রি করে ${GameEngine.formatTaka(value)} পেলেন।")
+        broadcastHostStateIfNeeded()
     }
 
     // -------------------------------------------------------------------------
     // Player-to-Player Trading
     // -------------------------------------------------------------------------
 
-    fun proposeTrade(offer: TradeOffer) {
+    private fun performProposeTrade(offer: TradeOffer) {
         val s = _gameState.value ?: return
         val toPlayer = s.players.getOrNull(offer.toPlayerId) ?: return
         val fromPlayer = s.players.getOrNull(offer.fromPlayerId) ?: return
@@ -1144,6 +2200,7 @@ class GameViewModel : ViewModel() {
                 addLog("${toPlayer.name} লেনদেনের প্রস্তাব প্রত্যাখ্যান করেছেন।", MoneyLossRed)
                 _gameState.update { it?.copy(statusBannerBn = "${toPlayer.name} প্রস্তাব প্রত্যাখ্যান করেছেন।") }
             }
+            broadcastHostStateIfNeeded()
         } else {
             _gameState.update {
                 it?.copy(
@@ -1152,10 +2209,11 @@ class GameViewModel : ViewModel() {
                     statusBannerBn = "${toPlayer.name}-এর জন্য লেনদেনের প্রস্তাব!"
                 )
             }
+            broadcastHostStateIfNeeded()
         }
     }
 
-    fun respondToTrade(accept: Boolean) {
+    private fun performRespondToTrade(accept: Boolean) {
         val s = _gameState.value ?: return
         val offer = s.pendingTrade ?: return
         val toName = s.players.getOrNull(offer.toPlayerId)?.name.orEmpty()
@@ -1171,6 +2229,7 @@ class GameViewModel : ViewModel() {
                 turnPhase = TurnPhase.TURN_READY_TO_END
             )
         }
+        broadcastHostStateIfNeeded()
         scheduleAiTurnIfNeeded()
     }
 
@@ -1230,7 +2289,7 @@ class GameViewModel : ViewModel() {
     // End Turn, Bankruptcy & Victory
     // -------------------------------------------------------------------------
 
-    fun endTurn() {
+    private fun performEndTurn() {
         val s = _gameState.value ?: return
         if (s.turnPhase != TurnPhase.TURN_READY_TO_END) return
         finishTurnOrVictory()
@@ -1241,7 +2300,6 @@ class GameViewModel : ViewModel() {
         val s = _gameState.value ?: return
         val active = s.activePlayer
 
-        // Clean bonus turn transition on Doubles!
         if (active != null && !active.isBankrupt && s.bonusTurnAvailable && !active.inJail) {
             _gameState.update {
                 it?.copy(
@@ -1251,6 +2309,7 @@ class GameViewModel : ViewModel() {
                     statusBannerBn = "ডাবল বোনাস চাল! ${active.name} আবার ছক্কা চালুন।"
                 )
             }
+            broadcastHostStateIfNeeded()
             scheduleAiTurnIfNeeded()
             return
         }
@@ -1276,6 +2335,7 @@ class GameViewModel : ViewModel() {
                 statusBannerBn = "${nextPlayer?.name.orEmpty()}-এর চাল!"
             )
         }
+        broadcastHostStateIfNeeded()
         scheduleAiTurnIfNeeded()
     }
 
@@ -1290,7 +2350,6 @@ class GameViewModel : ViewModel() {
 
             val mutableOwn = s.ownership.toMutableMap()
             var raised = 0
-            // 1. Sell houses first
             for ((tileIdx, own) in ownedEntries) {
                 var h = own.houses
                 val tile = s.tiles[tileIdx]
@@ -1302,7 +2361,6 @@ class GameViewModel : ViewModel() {
                     mutableOwn[tileIdx] = own.copy(houses = h)
                 }
             }
-            // 2. Mortgage properties if still needed
             if (raised < cashNeeded) {
                 for ((tileIdx, own) in mutableOwn.entries.filter { it.value.ownerId == playerId && !it.value.isMortgaged && it.value.houses == 0 }) {
                     if (raised >= cashNeeded) break
@@ -1311,7 +2369,6 @@ class GameViewModel : ViewModel() {
                     mutableOwn[tileIdx] = own.copy(isMortgaged = true)
                 }
             }
-            // 3. Still short -> declare Bankruptcy
             val finalCash = player.cash + raised
             if (finalCash < 0) {
                 val remainingOwn = mutableOwn.filterValues { it.ownerId != playerId }
@@ -1347,6 +2404,7 @@ class GameViewModel : ViewModel() {
                 addLog("${player.name} ঋণ মেটাতে স্বয়ংক্রিয়ভাবে সম্পত্তি বন্ধক/বিক্রি করে ${GameEngine.formatTaka(raised)} সংগ্রহ করলেন।")
             }
         }
+        broadcastHostStateIfNeeded()
         checkVictoryOrScheduleAi()
     }
 
@@ -1373,6 +2431,11 @@ class GameViewModel : ViewModel() {
                     )
                 }
                 addLog("খেলা শেষ! বিজয়ী: ${winner.name}!", GoldBright)
+                if (s.wifiRole == WifiSessionRole.HOST) {
+                    matchStorage.clearSavedHostMatch()
+                    _lobbyState.update { it.copy(hasSavedHostMatch = false) }
+                    broadcastHostStateIfNeeded()
+                }
                 return true
             }
         }
@@ -1390,6 +2453,11 @@ class GameViewModel : ViewModel() {
                     )
                 }
                 addLog("লক্ষ্য অর্জিত! বিজয়ী: ${targetHit.name}!", GoldBright)
+                if (s.wifiRole == WifiSessionRole.HOST) {
+                    matchStorage.clearSavedHostMatch()
+                    _lobbyState.update { it.copy(hasSavedHostMatch = false) }
+                    broadcastHostStateIfNeeded()
+                }
                 return true
             }
         }
@@ -1410,6 +2478,11 @@ class GameViewModel : ViewModel() {
             )
         }
         addLog("$reason সর্বোচ্চ সম্পদে বিজয়ী: ${winner.name}!", GoldBright)
+        if (s.wifiRole == WifiSessionRole.HOST) {
+            matchStorage.clearSavedHostMatch()
+            _lobbyState.update { it.copy(hasSavedHostMatch = false) }
+            broadcastHostStateIfNeeded()
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1418,6 +2491,7 @@ class GameViewModel : ViewModel() {
 
     private fun scheduleAiTurnIfNeeded() {
         val s = _gameState.value ?: return
+        if (s.wifiRole == WifiSessionRole.CLIENT || s.isHostPaused) return
         if (s.turnPhase == TurnPhase.GAME_OVER) return
         val active = s.activePlayer ?: return
         if (!active.isBot || active.isBankrupt) return
@@ -1446,7 +2520,8 @@ class GameViewModel : ViewModel() {
             delay(scaledDelay(baseDelay, minMs = 190L, maxMs = 2400L))
 
             val current = _gameState.value ?: return@launch
-            if (current.turnPhase != phase ||
+            if (current.isHostPaused ||
+                current.turnPhase != phase ||
                 current.activePlayer?.id != scheduledPlayerId ||
                 current.roundNumber != scheduledRound ||
                 current.doublesCount != scheduledDoubles ||
@@ -1458,37 +2533,38 @@ class GameViewModel : ViewModel() {
                     val bot = current.activePlayer ?: return@launch
                     if (bot.inJail) {
                         if (bot.jailFreeCards > 0) {
-                            useJailFreeCard()
+                            performUseJailFreeCard()
                             delay(scaledDelay(300L, minMs = 110L, maxMs = 800L))
                         } else if (bot.cash >= 220) {
-                            payJailBail()
+                            performPayJailBail()
                             delay(scaledDelay(300L, minMs = 110L, maxMs = 800L))
                         }
                     }
-                    rollDice()
+                    performRollDice()
                 }
                 TurnPhase.AWAITING_BUY_DECISION -> {
                     val bot = current.activePlayer ?: return@launch
                     val pending = current.pendingBuy ?: return@launch
                     val tile = current.tiles[pending.tileIndex]
                     if (GameEngine.aiShouldBuyProperty(current, bot, tile)) {
-                        buyPendingProperty()
+                        performBuyPendingProperty()
                     } else {
-                        skipPendingBuy(startAuction = true)
+                        performSkipPendingBuy(startAuction = true)
                     }
                 }
                 TurnPhase.AWAITING_CARD_ACK -> {
-                    acknowledgeDrawnCard()
+                    performAcknowledgeDrawnCard()
                 }
                 TurnPhase.TURN_READY_TO_END -> {
                     val bot = current.activePlayer ?: return@launch
                     tryAiBuildHouses(bot.id)
                     delay(scaledDelay(380L, minMs = 130L, maxMs = 1100L))
                     val latest = _gameState.value ?: return@launch
-                    if (latest.turnPhase == TurnPhase.TURN_READY_TO_END &&
+                    if (!latest.isHostPaused &&
+                        latest.turnPhase == TurnPhase.TURN_READY_TO_END &&
                         latest.activePlayer?.id == bot.id
                     ) {
-                        endTurn()
+                        performEndTurn()
                     }
                 }
                 else -> Unit
@@ -1510,7 +2586,7 @@ class GameViewModel : ViewModel() {
             val candidate = s.tiles.firstOrNull {
                 GameEngine.canBuildHouse(s, botId, it.index) && (bot.cash - it.houseCost) >= reserve
             } ?: break
-            buildHouse(candidate.index)
+            performBuildHouse(candidate.index)
         }
     }
 
@@ -1648,6 +2724,7 @@ class GameViewModel : ViewModel() {
                     state.copy(activeBigEvent = null)
                 } else state
             }
+            broadcastHostStateIfNeeded()
         }
     }
 

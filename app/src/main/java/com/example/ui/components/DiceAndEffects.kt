@@ -160,6 +160,17 @@ fun Twin3DDiceArena(
             }
         }
 
+        if (canTapToRoll && !isRolling && !showDoublesBanner) {
+            Text(
+                text = "ট্যাপ করে ছক্কা চালুন",
+                fontFamily = HindSiliguriFontFamily,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                color = GoldBright,
+                modifier = Modifier.padding(top = 3.dp)
+            )
+        }
+
         AnimatedVisibility(
             visible = showDoublesBanner && !isRolling,
             enter = scaleIn() + fadeIn(),
@@ -619,3 +630,134 @@ fun FlippingEventCardOverlay(
         }
     }
 }
+
+/**
+ * Interactive 3D flip preview when a player taps either center Card Deck (ভাগ্য পরীক্ষা or সুযোগ গ্রহণ).
+ */
+@Composable
+fun DeckPreview3DOverlay(
+    deckType: CardDeckType,
+    remainingCount: Int,
+    onDismiss: () -> Unit
+) {
+    val flip = remember(deckType) { Animatable(180f) }
+    LaunchedEffect(deckType) {
+        flip.animateTo(0f, tween(420, easing = FastOutSlowInEasing))
+    }
+    val isFortune = deckType == CardDeckType.FORTUNE
+    val accent = if (isFortune) Color(0xFFB45309) else Color(0xFF047857)
+    val sampleCards = remember(deckType) {
+        if (isFortune) BoardData.fortuneCards else BoardData.chanceCards
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.62f))
+            .clickable(onClick = onDismiss),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(max = 315.dp)
+                .fillMaxWidth(0.86f)
+                .graphicsLayer {
+                    rotationY = flip.value
+                    cameraDistance = 16f * density
+                }
+                .shadow(18.dp, RoundedCornerShape(22.dp))
+                .clip(RoundedCornerShape(22.dp))
+                .background(TileIvory)
+                .border(3.dp, accent, RoundedCornerShape(22.dp))
+                .clickable(enabled = false) {}
+                .padding(bottom = 14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(accent)
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Icon(
+                    imageVector = if (isFortune) Icons.Filled.Casino else Icons.Filled.AutoAwesome,
+                    contentDescription = null,
+                    tint = GoldBright,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "${deckType.labelBn} ($remainingCount কার্ড)",
+                    fontFamily = NotoSerifBengaliFontFamily,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Text(
+                text = if (isFortune)
+                    "বোর্ডের 'ভাগ্য পরীক্ষা' ঘরে পড়লে এই ডেক থেকে উপরের কার্ডটি উঠবে।"
+                else
+                    "বোর্ডের 'সুযোগ গ্রহণ' ঘরে পড়লে এই ডেক থেকে উপরের কার্ডটি উঠবে।",
+                fontFamily = HindSiliguriFontFamily,
+                fontSize = 12.5.sp,
+                color = TileSubInk,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(horizontal = 16.dp)
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                sampleCards.take(4).forEach { card ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color.White, RoundedCornerShape(8.dp))
+                            .border(1.dp, accent.copy(alpha = 0.25f), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .background(accent, CircleShape)
+                        )
+                        Text(
+                            text = card.titleBn,
+                            fontFamily = HindSiliguriFontFamily,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TileInk
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Button(
+                onClick = onDismiss,
+                colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color.White),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .fillMaxWidth(0.65f)
+            ) {
+                Text("ঠিক আছে", fontFamily = HindSiliguriFontFamily, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+

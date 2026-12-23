@@ -1,0 +1,6 @@
+{
+  "name": "ধনী হওয়ার মজার খেলা",
+  "description": "বাংলাদেশের জনপ্রিয় টার্ন-ভিত্তিক সম্পত্তি বাণিজ্য বোর্ড গেম — ৪0 ঘরের বোর্ড, পোষা প্রাণী টোকেন, এআই বট, পাস অ্যান্ড প্লে, ট্রেডিং ও অ্যানিমেশনসহ।",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
